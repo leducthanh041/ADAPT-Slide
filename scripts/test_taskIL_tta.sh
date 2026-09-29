@@ -109,6 +109,7 @@ if [ -n "$ACTIVE_BEST_CONFIG" ]; then
     else
     eval "$("$PYTHON_BIN" - "$ACTIVE_BEST_CONFIG" <<'PY'
 import json
+import os
 import shlex
 import sys
 
@@ -128,7 +129,9 @@ mapping = {
     "select_mode": "TTA_SELECT_MODE",
 }
 for key, env_name in mapping.items():
-    if key in cfg:
+    # Explicit launcher overrides define an ablation point and must take
+    # precedence over the selected best configuration.
+    if key in cfg and env_name not in os.environ:
         print(f"{env_name}={shlex.quote(str(cfg[key]))}")
 PY
 )"

@@ -68,6 +68,7 @@ TTA_M="${TTA_M:-8}"                         # sub-bags/slide
 TTA_K_SUB="${TTA_K_SUB:-300}"               # patches/sub-bag
 TTA_TOP_RATIO="${TTA_TOP_RATIO:-0.5}"       # confident sub-bag ratio
 TTA_ALPHA="${TTA_ALPHA:-0.5}"               # task loss weight
+TTA_CLASS_LOSS_WEIGHT="${TTA_CLASS_LOSS_WEIGHT:-1.0}"  # L_class weight; loss ablation only
 TTA_BETA="${TTA_BETA:-1.0}"                 # L2 anchor weight
 TTA_LR="${TTA_LR:-1e-4}"                    # LN optimizer lr
 TTA_N_STEPS="${TTA_N_STEPS:-5}"             # best continual setting from n_steps sweep
@@ -218,7 +219,7 @@ echo "[INFO] merge_model_path=$MERGE_MODEL_PATH_FORWARD"
 echo "[INFO] tta_result_csv=$TTA_RESULT_CSV"
 echo "[INFO] cuda_visible_devices=${CUDA_VISIBLE_DEVICES:-<unset>}"
 echo "[INFO] tta_variants=$TTA_VARIANTS"
-echo "[INFO] TTA M=$TTA_M | K_sub=$TTA_K_SUB | top_ratio=$TTA_TOP_RATIO | alpha=$TTA_ALPHA | beta=$TTA_BETA | lr=$TTA_LR | n_steps=$TTA_N_STEPS | param_scope=$TTA_PARAM_SCOPE | entropy_threshold=$TTA_ENTROPY_THRESHOLD | reset=$RESET_LABEL | verbose_loss=$TTA_VERBOSE_LOSS"
+echo "[INFO] TTA M=$TTA_M | K_sub=$TTA_K_SUB | top_ratio=$TTA_TOP_RATIO | class_loss_weight=$TTA_CLASS_LOSS_WEIGHT | alpha=$TTA_ALPHA | beta=$TTA_BETA | lr=$TTA_LR | n_steps=$TTA_N_STEPS | param_scope=$TTA_PARAM_SCOPE | entropy_threshold=$TTA_ENTROPY_THRESHOLD | reset=$RESET_LABEL | verbose_loss=$TTA_VERBOSE_LOSS"
 echo "[INFO] bugfix_ablation gamma=$TTA_GAMMA | select_mode=$TTA_SELECT_MODE | use_task_diversity=$TTA_USE_TASK_DIVERSITY | no_task_agreement=$TTA_NO_TASK_AGREEMENT"
 echo "[INFO] prompt_adapt no_teacher=$TTA_NO_TEACHER | ema_alpha=$TTA_EMA_ALPHA | no_adapt_prompts=$TTA_NO_ADAPT_PROMPTS | ema_alpha_prompt=$TTA_EMA_ALPHA_PROMPT | delta_margin=$TTA_DELTA_MARGIN | tp_anchor_beta=$TTA_TP_ANCHOR_BETA | gamma_margin=$TTA_GAMMA_MARGIN | no_reset_prompt_per_task=$TTA_NO_RESET_PROMPT_PER_TASK | naive_teacher_mode=always_no_teacher"
 
@@ -293,6 +294,7 @@ TTA_ARGS=(
     --K_sub             "$TTA_K_SUB"
     --top_ratio         "$TTA_TOP_RATIO"
     --alpha             "$TTA_ALPHA"
+    --class_loss_weight "$TTA_CLASS_LOSS_WEIGHT"
     --beta              "$TTA_BETA"
     --lr                "$TTA_LR"
     --n_steps           "$TTA_N_STEPS"

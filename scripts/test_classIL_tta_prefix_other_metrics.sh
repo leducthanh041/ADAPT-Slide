@@ -20,6 +20,19 @@ USE_BEST_CONFIG="${USE_BEST_CONFIG:-1}"
 FOLD_START="${FOLD_START:-0}"
 FOLD_END="${FOLD_END:-}"
 
+# Prefix evaluation constructs a fresh set of loaders for every
+# fold/prefix/task combination. Keep it single-process by default so an
+# inherited WSI_NUM_WORKERS setting cannot exhaust PyTorch shared-memory FDs.
+PREFIX_WSI_NUM_WORKERS="${PREFIX_WSI_NUM_WORKERS:-0}"
+case "$PREFIX_WSI_NUM_WORKERS" in
+    ''|*[!0-9]*)
+        echo "[ERROR] PREFIX_WSI_NUM_WORKERS must be a non-negative integer, got: $PREFIX_WSI_NUM_WORKERS" >&2
+        exit 1
+        ;;
+esac
+export WSI_NUM_WORKERS="$PREFIX_WSI_NUM_WORKERS"
+export WSI_PERSISTENT_WORKERS=0
+
 case "$MODE" in
     tcp|naive|all) ;;
     *) echo "[ERROR] Unsupported MODE=$MODE (expected tcp|naive|all)" >&2; exit 1 ;;
@@ -126,6 +139,7 @@ TTA_M="${TTA_M:-8}"
 TTA_K_SUB="${TTA_K_SUB:-300}"
 TTA_TOP_RATIO="${TTA_TOP_RATIO:-0.5}"
 TTA_ALPHA="${TTA_ALPHA:-0.5}"
+TTA_CLASS_LOSS_WEIGHT="${TTA_CLASS_LOSS_WEIGHT:-1.0}"
 TTA_BETA="${TTA_BETA:-1.0}"
 TTA_LR="${TTA_LR:-1e-4}"
 TTA_N_STEPS="${TTA_N_STEPS:-5}"
@@ -223,6 +237,7 @@ run_one_mode() {
         --K_sub "$TTA_K_SUB"
         --top_ratio "$TTA_TOP_RATIO"
         --alpha "$TTA_ALPHA"
+        --class_loss_weight "$TTA_CLASS_LOSS_WEIGHT"
         --beta "$TTA_BETA"
         --lr "$TTA_LR"
         --n_steps "$TTA_N_STEPS"
@@ -267,7 +282,7 @@ run_one_mode() {
         echo "[INFO] merge_model_path=$MERGE_MODEL_PATH"
         echo "[INFO] output_dir=$output_dir"
         echo "[INFO] cuda_visible_devices=${CUDA_VISIBLE_DEVICES:-<unset>}"
-        echo "[INFO] TTA M=$TTA_M K_sub=$TTA_K_SUB top_ratio=$TTA_TOP_RATIO alpha=$TTA_ALPHA beta=$TTA_BETA lr=$TTA_LR n_steps=$TTA_N_STEPS param_scope=$TTA_PARAM_SCOPE entropy_threshold=$TTA_ENTROPY_THRESHOLD"
+        echo "[INFO] TTA M=$TTA_M K_sub=$TTA_K_SUB top_ratio=$TTA_TOP_RATIO class_loss_weight=$TTA_CLASS_LOSS_WEIGHT alpha=$TTA_ALPHA beta=$TTA_BETA lr=$TTA_LR n_steps=$TTA_N_STEPS param_scope=$TTA_PARAM_SCOPE entropy_threshold=$TTA_ENTROPY_THRESHOLD"
         echo "[INFO] command=${args[*]}"
         "${args[@]}"
         echo "[INFO] finished at $(date)"
@@ -277,6 +292,7 @@ run_one_mode() {
 echo "[INFO] start at $(date)"
 echo "[INFO] setting=$SETTING order=$ORDER mode=$MODE use_best_config=$USE_BEST_CONFIG"
 echo "[INFO] log_root=$LOG_ROOT"
+echo "[INFO] prefix_loader_workers=$WSI_NUM_WORKERS persistent_workers=$WSI_PERSISTENT_WORKERS"
 
 if [ "$MODE" = "all" ]; then
     run_one_mode tcp

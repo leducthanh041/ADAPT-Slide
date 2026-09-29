@@ -34,6 +34,7 @@ from adapt_slide.constants import K_PATCHES
 from adapt_slide.datasets import Sequential_Generic_MIL_Dataset
 from adapt_slide.metrics import backward_transfer, forgetting, pad_numpy_arrays
 from adapt_slide.tta_adapter import MergeSlide_TTA, load_task_weights
+from adapt_slide.tta_frameworks import NaiveTTAFramework
 from adapt_slide.utils import get_eval_metrics, seed_torch
 
 from test_classIL_tta import (
@@ -246,6 +247,90 @@ def _write_rows(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def _read_matrix(path: Path) -> np.ndarray:
+    with path.open(newline="") as handle:
+        rows = list(csv.reader(handle))
+    return np.array(
+        [
+            [float(value) if value else np.nan for value in row[1:]]
+            for row in rows[1:]
+        ],
+        dtype=np.float64,
+    )
+
+
+def _summarize_fold_matrices(
+    acc_matrix: np.ndarray,
+    bacc_matrix: np.ndarray,
+    count_matrix: np.ndarray,
+    routing_matrix: np.ndarray,
+) -> dict[str, float]:
+    num_tasks = acc_matrix.shape[0]
+    acc_per_task_all_seqs = [
+        acc_matrix[row_idx, : row_idx + 1].tolist()
+        for row_idx in range(num_tasks)
+    ]
+    bacc_per_task_all_seqs = [
+        bacc_matrix[row_idx, : row_idx + 1].tolist()
+        for row_idx in range(num_tasks)
+    ]
+    acc_all_seqs = [
+        _weighted_prefix_acc(acc_matrix[row_idx], count_matrix[row_idx])
+        for row_idx in range(num_tasks)
+    ]
+    routing_per_prefix = [
+        routing_matrix[row_idx, : row_idx + 1]
+        for row_idx in range(num_tasks)
+    ]
+    routing_values = np.concatenate(routing_per_prefix)
+    return {
+        "macc_acc": float(np.mean(acc_all_seqs)),
+        "fgt_acc": forgetting([row.copy() for row in acc_per_task_all_seqs]),
+        "bwt_acc": backward_transfer(
+            [row.copy() for row in acc_per_task_all_seqs]
+        ),
+        "macc_bacc_task_mean": float(
+            np.mean([np.mean(row) for row in bacc_per_task_all_seqs])
+        ),
+        "fgt_bacc": forgetting([row.copy() for row in bacc_per_task_all_seqs]),
+        "bwt_bacc": backward_transfer(
+            [row.copy() for row in bacc_per_task_all_seqs]
+        ),
+        "mean_routing_task_acc": float(np.nanmean(routing_values)),
+    }
+
+
+def _collect_completed_fold_outputs(output_dir: Path, mode: str) -> tuple[list[dict], list[dict]]:
+    fold_summary_rows = []
+    event_rows = []
+    for fold_dir in sorted(
+        output_dir.glob("fold_*"), key=lambda path: int(path.name.split("_")[-1])
+    ):
+        required = [
+            fold_dir / "acc_matrix.csv",
+            fold_dir / "bacc_matrix.csv",
+            fold_dir / "count_matrix.csv",
+            fold_dir / "routing_matrix.csv",
+            fold_dir / "events.csv",
+        ]
+        if not all(path.is_file() for path in required):
+            continue
+
+        fold_id = int(fold_dir.name.split("_")[-1])
+        metrics = _summarize_fold_matrices(
+            _read_matrix(fold_dir / "acc_matrix.csv"),
+            _read_matrix(fold_dir / "bacc_matrix.csv"),
+            _read_matrix(fold_dir / "count_matrix.csv"),
+            _read_matrix(fold_dir / "routing_matrix.csv"),
+        )
+        fold_summary_rows.append({"fold": fold_id, "mode": mode, **metrics})
+
+        with (fold_dir / "events.csv").open(newline="") as handle:
+            event_rows.extend(csv.DictReader(handle))
+
+    return fold_summary_rows, event_rows
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Class-IL prefix-merge TTA mACC/FGT/BWT evaluation"
@@ -255,6 +340,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--merge_model_path", type=str, required=True)
     parser.add_argument("--output_dir", type=str, default="logs/prefix_tta_metrics")
     parser.add_argument("--mode", type=str, default="tcp", choices=["tcp", "naive"])
+    parser.add_argument(
+        "--framework", default="adapt_slide",
+        choices=["adapt_slide", "tent", "shot", "eata", "mean_teacher", "cotta", "no_tta"],
+        help="Use a naive feature-space framework baseline instead of ADAPT-Slide.",
+    )
+    parser.add_argument("--eata_entropy_ratio", type=float, default=0.4)
+    parser.add_argument("--eata_d_margin", type=float, default=0.05)
+    parser.add_argument("--eata_fisher_alpha", type=float, default=2000.0)
+    parser.add_argument("--eata_fisher_max_slides_per_task", type=int, default=0)
+    parser.add_argument("--cotta_anchor_threshold", type=float, default=0.1)
+    parser.add_argument("--cotta_aug_views", type=int, default=32)
+    parser.add_argument("--cotta_restore_prob", type=float, default=0.001)
+    parser.add_argument("--feature_noise_std", type=float, default=0.005)
     parser.add_argument("--fold_start", type=int, default=0)
     parser.add_argument("--fold_end", type=int, default=-1)
 
@@ -262,6 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--K_sub", type=int, default=300)
     parser.add_argument("--top_ratio", type=float, default=0.5)
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--class_loss_weight", type=float, default=1.0)
     parser.add_argument("--beta", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--n_steps", type=int, default=5)
@@ -302,6 +401,8 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.mode == "naive":
         args.no_teacher = True
+    if args.framework != "adapt_slide" and args.mode != "naive":
+        raise ValueError("Framework baselines support only naive Class-IL")
 
     local_hot_root = ensure_local_hot_storage()
     args.save_dir = str(resolve_hot_path(args.save_dir, local_hot_root))
@@ -382,7 +483,8 @@ def main() -> None:
             adapt_task_prompts = (not args.no_adapt_prompts) and seq_task >= 2
             gamma_margin = args.gamma_margin if seq_task >= 2 else 0.0
 
-            tta_model = MergeSlide_TTA(
+            if args.framework == "adapt_slide":
+                tta_model = MergeSlide_TTA(
                 backbone=base_model.vision_encoder,
                 task_prompts=task_prompts,
                 task_weights=task_weights,
@@ -395,6 +497,7 @@ def main() -> None:
                 K_sub=args.K_sub,
                 top_ratio=args.top_ratio,
                 alpha=args.alpha,
+                class_loss_weight=args.class_loss_weight,
                 beta=args.beta,
                 lr=args.lr,
                 n_steps=args.n_steps,
@@ -410,8 +513,34 @@ def main() -> None:
                 ema_alpha_prompt=args.ema_alpha_prompt,
                 delta_margin=args.delta_margin,
                 tp_anchor_beta=args.tp_anchor_beta,
-                gamma_margin=gamma_margin,
-            )
+                    gamma_margin=gamma_margin,
+                )
+            else:
+                tta_model = NaiveTTAFramework(
+                    backbone=base_model.vision_encoder,
+                    class_embeddings=all_class_embeddings,
+                    device=device,
+                    framework=args.framework,
+                    M=args.M, K_sub=args.K_sub, n_steps=args.n_steps,
+                    lr=args.lr, param_scope=args.tta_param_scope,
+                    eata_entropy_ratio=args.eata_entropy_ratio,
+                    eata_d_margin=args.eata_d_margin,
+                    eata_fisher_alpha=args.eata_fisher_alpha,
+                    ema_alpha=args.ema_alpha,
+                    cotta_anchor_threshold=args.cotta_anchor_threshold,
+                    cotta_aug_views=args.cotta_aug_views,
+                    cotta_restore_prob=args.cotta_restore_prob,
+                    feature_noise_std=args.feature_noise_std,
+                )
+                if args.framework == "eata":
+                    source_loaders = []
+                    for source_task in range(seq_task):
+                        train_loader, _, _ = seq_dataset.get_data_loaders(fold_id, source_task)
+                        source_loaders.append((source_task, train_loader))
+                    tta_model.compute_fisher(
+                        source_loaders, seq_dataset.task_to_global_class,
+                        max_slides_per_task=args.eata_fisher_max_slides_per_task,
+                    )
 
             prefix_accs = []
             prefix_baccs = []
@@ -516,15 +645,19 @@ def main() -> None:
             f"FGT={fgt*100:.4f}% BWT={bwt*100:.4f}%"
         )
 
-    _write_rows(output_dir / "fold_summary.csv", fold_summary_rows)
-    _write_rows(output_dir / "events_all_folds.csv", event_rows)
+    completed_fold_rows, completed_event_rows = _collect_completed_fold_outputs(
+        output_dir, args.mode
+    )
+    _write_rows(output_dir / "fold_summary.csv", completed_fold_rows)
+    _write_rows(output_dir / "events_all_folds.csv", completed_event_rows)
 
     summary = {}
     for key in (
         "macc_acc", "fgt_acc", "bwt_acc",
         "macc_bacc_task_mean", "fgt_bacc", "bwt_bacc",
+        "mean_routing_task_acc",
     ):
-        vals = np.array([row[key] for row in fold_summary_rows], dtype=np.float64)
+        vals = np.array([row[key] for row in completed_fold_rows], dtype=np.float64)
         summary[f"{key}_mean"] = float(np.nanmean(vals))
         summary[f"{key}_std"] = float(np.nanstd(vals))
 
@@ -532,6 +665,7 @@ def main() -> None:
         "mode": args.mode,
         "fold_start": int(args.fold_start),
         "fold_end": int(fold_end),
+        "completed_folds": [row["fold"] for row in completed_fold_rows],
         "num_tasks": int(num_tasks),
         "protocol": "baseline prefix checkpoints plus online TTA at each prefix",
         "macc_definition": "old baseline sample-weighted ACC over seen tasks per prefix",
@@ -553,6 +687,7 @@ def main() -> None:
         f"mACC(bACC task-mean): {summary['macc_bacc_task_mean_mean']*100:.4f}% ({summary['macc_bacc_task_mean_std']*100:.4f}%)",
         f"FGT(bACC):            {summary['fgt_bacc_mean']*100:.4f}% ({summary['fgt_bacc_std']*100:.4f}%)",
         f"BWT(bACC):            {summary['bwt_bacc_mean']*100:.4f}% ({summary['bwt_bacc_std']*100:.4f}%)",
+        f"Mean Routing Task ACC: {summary['mean_routing_task_acc_mean']*100:.4f}% ({summary['mean_routing_task_acc_std']*100:.4f}%)",
         f"[INFO] Saved outputs to: {output_dir}",
     ]
     report = "\n".join(lines)

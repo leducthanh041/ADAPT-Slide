@@ -65,6 +65,74 @@ _PROMPT_FN_MAP = {
 }
 
 
+def class_metric_labels(task_names: list, num_classes: list) -> list[str]:
+    """Return stable cohort/class labels in the active continual-task order."""
+    return [
+        f"{task_name}/class_{class_id}"
+        for task_name, count in zip(task_names, num_classes)
+        for class_id in range(count)
+    ]
+
+
+def safe_ovr_auc(
+    targets: np.ndarray,
+    probabilities: np.ndarray,
+    class_id: int,
+) -> float:
+    """Compute one-vs-rest AUC, returning NaN when a class is not evaluable."""
+    binary_targets = (targets == class_id).astype(int)
+    if np.unique(binary_targets).size < 2:
+        return float("nan")
+    return float(roc_auc_score(binary_targets, probabilities[:, class_id]))
+
+
+def summarize_per_class_metrics(
+    metric_labels: list[str],
+    recalls: list[np.ndarray],
+    precisions: list[np.ndarray],
+    aucs: list[np.ndarray],
+) -> list[dict[str, float | int | str]]:
+    """Aggregate fold-level per-class metrics into publication-ready rows."""
+    metric_arrays = {
+        "recall": np.stack(recalls),
+        "precision": np.stack(precisions),
+        "auc": np.stack(aucs),
+    }
+    rows: list[dict[str, float | int | str]] = []
+    for class_index, label in enumerate(metric_labels):
+        row: dict[str, float | int | str] = {
+            "class_index": class_index,
+            "class_label": label,
+        }
+        for metric_name, values in metric_arrays.items():
+            class_values = values[:, class_index]
+            row[f"{metric_name}_mean"] = float(np.nanmean(class_values))
+            row[f"{metric_name}_std"] = float(np.nanstd(class_values))
+            row[f"{metric_name}_valid_folds"] = int(
+                np.count_nonzero(~np.isnan(class_values))
+            )
+        rows.append(row)
+    return rows
+
+
+def print_per_class_metrics(rows: list[dict[str, float | int | str]]) -> None:
+    """Print per-class recall, precision, and AUC as mean (STD) percentages."""
+    display_names = {
+        "recall": "Recall per class",
+        "precision": "Precision per class",
+        "auc": "AUC per class",
+    }
+    for metric_name, heading in display_names.items():
+        print(f"\n{heading}:")
+        for row in rows:
+            mean = float(row[f"{metric_name}_mean"])
+            std = float(row[f"{metric_name}_std"])
+            print(
+                f"  {row['class_label']}: {mean * 100:.4f}% "
+                f"({std * 100:.4f}%)"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Path helpers -- identical to test_classIL_task_prompt.py
 # ---------------------------------------------------------------------------
@@ -113,10 +181,18 @@ def resolve_hot_path(path: str, local_root: Path) -> Path:
 # Build all_class_embeddings (naive mode only)
 # ---------------------------------------------------------------------------
 
-def build_class_embeddings(device, task_names: list) -> torch.Tensor:
+def build_class_embeddings(
+    device,
+    task_names: list,
+    local_files_only: bool = False,
+) -> torch.Tensor:
     """[768, C_total] -- identical logic to test_classIL_task_prompt.py."""
     print("Building all_class_embeddings for naive mode ...")
-    titan = AutoModel.from_pretrained("MahmoodLab/TITAN", trust_remote_code=True)
+    titan = AutoModel.from_pretrained(
+        "MahmoodLab/TITAN",
+        trust_remote_code=True,
+        local_files_only=local_files_only,
+    )
     titan = titan.to(device)
     _, templates = brca_prompts()
     all_prompts = []
@@ -280,6 +356,8 @@ if __name__ == "__main__":
     parser.add_argument("--K_sub",             type=int,   default=300)
     parser.add_argument("--top_ratio",         type=float, default=0.5)
     parser.add_argument("--alpha",             type=float, default=0.5)
+    parser.add_argument("--class_loss_weight", type=float, default=1.0,
+                        help="Weight of L_class; set to 0 only for loss ablation.")
     parser.add_argument("--beta",              type=float, default=1.0)
     parser.add_argument("--lr",                type=float, default=1e-4)
     parser.add_argument("--n_steps",           type=int,   default=1)
@@ -414,6 +492,7 @@ if __name__ == "__main__":
 
     for fold_id in tqdm(range(cfg.training.num_folds), desc="Folds"):
         fold = f"fold_{fold_id}"
+        fold_result_start = len(all_results)
 
         merge_path = Path(args.merge_model_path) / fold / "merged_final.pth"
         print(f"\nLoading: {merge_path}")
@@ -440,6 +519,7 @@ if __name__ == "__main__":
             K_sub                = args.K_sub,
             top_ratio            = args.top_ratio,
             alpha                = args.alpha,
+            class_loss_weight    = args.class_loss_weight,
             beta                 = args.beta,
             lr                   = args.lr,
             n_steps              = args.n_steps,
@@ -536,19 +616,12 @@ if __name__ == "__main__":
             if args.mode == "tcp":
                 # Local class indices
                 for i in range(seq_dataset.num_classes[task_id]):
-                    all_aucs.append(
-                        roc_auc_score((targets_all == i).astype(int), probs_all[:, i])
-                    )
+                    all_aucs.append(safe_ovr_auc(targets_all, probs_all, i))
             else:
                 # Global class indices (targets_all already in global space)
                 global_idxs = sorted(seq_dataset.task_to_global_class[task_id].values())
                 for g_idx in global_idxs:
-                    all_aucs.append(
-                        roc_auc_score(
-                            (targets_all == g_idx).astype(int),
-                            probs_all[:, g_idx]
-                        )
-                    )
+                    all_aucs.append(safe_ovr_auc(targets_all, probs_all, g_idx))
 
         n_adapted = tta_model.n_adapted
         n_skipped = tta_model.n_skipped
@@ -563,14 +636,27 @@ if __name__ == "__main__":
 
         overall_accs.append(np.mean(all_accs))
         overall_baccs.append(np.mean(all_baccs))
-        overall_macro_f1s.append(
-            f1_score(all_targets_g, all_preds_g, average="macro"))
+        fold_macro_f1 = f1_score(all_targets_g, all_preds_g, average="macro")
+        overall_macro_f1s.append(fold_macro_f1)
         overall_weighted_f1s.append(
             f1_score(all_targets_g, all_preds_g, average="weighted"))
-        overall_recalls.append(
-            recall_score(all_targets_g, all_preds_g, average=None))
-        overall_precisions.append(
-            precision_score(all_targets_g, all_preds_g, average=None))
+        for row in all_results[fold_result_start:]:
+            row["fold_macro_f1"] = fold_macro_f1
+        global_labels = np.arange(sum(seq_dataset.num_classes))
+        overall_recalls.append(recall_score(
+            all_targets_g,
+            all_preds_g,
+            labels=global_labels,
+            average=None,
+            zero_division=0,
+        ))
+        overall_precisions.append(precision_score(
+            all_targets_g,
+            all_preds_g,
+            labels=global_labels,
+            average=None,
+            zero_division=0,
+        ))
         overall_aucs.append(np.array(all_aucs))
         overall_times.append(fold_time / num_tasks)
         all_acc_per_task.append(acc_per_task)
@@ -596,6 +682,14 @@ if __name__ == "__main__":
           f" ({np.std(overall_weighted_f1s)*100:.4f}%)")
     print(f"Inference time: {np.mean(overall_times):.3f}s"
           f" ({np.std(overall_times):.3f}s)")
+
+    per_class_rows = summarize_per_class_metrics(
+        class_metric_labels(seq_dataset.task_names, seq_dataset.num_classes),
+        overall_recalls,
+        overall_precisions,
+        overall_aucs,
+    )
+    print_per_class_metrics(per_class_rows)
 
     print("\nAcc per task:")
     accs = {t: [] for t in range(num_tasks)}
@@ -634,6 +728,15 @@ if __name__ == "__main__":
             writer.writeheader()
             writer.writerows(all_results)
         print(f"\n[INFO] Saved result CSV: {result_csv_path}")
+
+        per_class_csv_path = result_csv_path.with_name(
+            f"{result_csv_path.stem}_per_class_metrics.csv"
+        )
+        with per_class_csv_path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(per_class_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(per_class_rows)
+        print(f"[INFO] Saved per-class metrics CSV: {per_class_csv_path}")
 
     total_elapsed_s = float(time.perf_counter() - eval_wall_start)
     total_slide_count = int(sum(row["n_samples"] for row in all_results))

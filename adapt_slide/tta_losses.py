@@ -46,6 +46,7 @@ def dual_level_tta_loss(
     class_logits:        torch.Tensor,
     task_logits:         torch.Tensor,
     alpha:                float = 0.5,
+    class_loss_weight:    float = 1.0,
     use_class_diversity:  bool  = True,
     use_task_diversity:   bool  = False,   # PATCH: default OFF (was the bug)
     use_task_agreement:   bool  = True,    # PATCH: new, CoTTA-style
@@ -81,7 +82,7 @@ def dual_level_tta_loss(
 
     l_task = l_task_ent - l_task_div + gamma * l_task_agree
 
-    total = l_class + alpha * l_task
+    total = class_loss_weight * l_class + alpha * l_task
 
     log = {
         "loss/class_ent":    l_class_ent.item(),
@@ -89,6 +90,7 @@ def dual_level_tta_loss(
         "loss/task_ent":     l_task_ent.item(),
         "loss/task_div":     l_task_div.item() if use_task_diversity else 0.0,
         "loss/task_agree":   l_task_agree.item() if use_task_agreement else 0.0,
+        "loss/class_weight": class_loss_weight,
         "loss/total":        total.item(),
     }
     return total, log

@@ -130,6 +130,7 @@ class MergeSlide_TTA(nn.Module):
         K_sub:                int   = 300,
         top_ratio:            float = 0.5,
         alpha:                float = 0.5,
+        class_loss_weight:    float = 1.0,
         beta:                 float = 1.0,
         lr:                   float = 1e-4,
         n_steps:              int   = 1,
@@ -188,6 +189,7 @@ class MergeSlide_TTA(nn.Module):
         self.K_sub                = K_sub
         self.top_ratio            = top_ratio
         self.alpha                = alpha
+        self.class_loss_weight    = class_loss_weight
         self.beta                 = beta
         self.n_steps              = n_steps
         self.episodic             = episodic
@@ -257,7 +259,8 @@ class MergeSlide_TTA(nn.Module):
             f"[MergeSlide-TTA] {mode_info} | LN layers={num_ln} | "
             f"param_scope={param_scope} | trainable_params={n_trainable:,}/{n_total:,} | "
             f"M={M} sub-bags | K_sub={K_sub} | "
-            f"top_ratio={top_ratio} | alpha={alpha} | beta={beta} | "
+            f"top_ratio={top_ratio} | class_loss_weight={class_loss_weight} | "
+            f"alpha={alpha} | beta={beta} | "
             f"lr={lr} | n_steps={n_steps} | reset=continual | "
             f"entropy_threshold={entropy_threshold} | "
             f"select_mode={select_mode} | use_task_diversity={use_task_diversity} | "
@@ -454,6 +457,7 @@ class MergeSlide_TTA(nn.Module):
         loss, log = dual_level_tta_loss(
             class_logits[sel_idx], task_logits[sel_idx],
             effective_alpha,
+            class_loss_weight=self.class_loss_weight,
             use_class_diversity=use_class_div,
             use_task_diversity=use_task_div,
             use_task_agreement=use_task_agree,

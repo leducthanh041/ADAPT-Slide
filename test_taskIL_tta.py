@@ -13,6 +13,7 @@ Usage:
         --merge_model_path ./checkpoints/merged
 """
 import argparse
+import csv
 import json
 import os
 import time
@@ -31,6 +32,8 @@ from adapt_slide.datasets import Sequential_Generic_MIL_Dataset
 from adapt_slide.metrics import pad_numpy_arrays
 from adapt_slide.utils import get_eval_metrics, seed_torch
 from adapt_slide.tta_adapter import MergeSlide_TTA, load_task_weights
+from adapt_slide.tta_frameworks import NaiveTTAFramework
+from test_classIL_tta import build_class_embeddings
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 HOT_DIR_NAMES = {"checkpoints", "logs", "sqlite"}
@@ -114,7 +117,7 @@ def eval_task_taskil_tta(
             loss_logs.append(adapt_log)
 
         preds_all.append(np.array([pred_class]))
-        probs_all.append(probs.numpy())
+        probs_all.append(probs.float().cpu().numpy())
         targets_all.append(label.numpy())
 
     preds_arr   = np.concatenate(preds_all)
@@ -147,6 +150,8 @@ if __name__ == "__main__":
     parser.add_argument("--config",           type=str, default="configs/default.yaml")
     parser.add_argument("--save_dir",         type=str, required=True)
     parser.add_argument("--merge_model_path", type=str, required=True)
+    parser.add_argument("--framework", default="adapt_slide",
+                        choices=["adapt_slide", "tent", "shot", "eata", "mean_teacher", "cotta", "no_tta"])
     # TTA hyperparams
     parser.add_argument("--M",                 type=int,   default=8)
     parser.add_argument("--K_sub",             type=int,   default=300)
@@ -167,6 +172,19 @@ if __name__ == "__main__":
         help="[Deprecated/Ignored] MergeSlide-TTA now always uses continual adaptation without reset.",
     )
     parser.add_argument("--verbose_loss",      action="store_true")
+    parser.add_argument("--eata_entropy_ratio", type=float, default=0.4)
+    parser.add_argument("--eata_d_margin", type=float, default=0.05)
+    parser.add_argument("--eata_fisher_alpha", type=float, default=2000.0)
+    parser.add_argument("--ema_alpha", type=float, default=0.999)
+    parser.add_argument("--cotta_anchor_threshold", type=float, default=0.1)
+    parser.add_argument("--cotta_aug_views", type=int, default=32)
+    parser.add_argument("--cotta_restore_prob", type=float, default=0.001)
+    parser.add_argument("--feature_noise_std", type=float, default=0.005)
+    parser.add_argument("--eata_fisher_max_slides_per_task", type=int, default=0)
+    parser.add_argument("--fold_start", type=int, default=0)
+    parser.add_argument("--fold_end", type=int, default=-1)
+    parser.add_argument("--result_csv", type=str, default="")
+    parser.add_argument("--local_files_only", action="store_true")
     parser.add_argument(
         "--efficiency_json",
         type=str,
@@ -186,6 +204,8 @@ if __name__ == "__main__":
         args.efficiency_json = str(resolve_hot_path(args.efficiency_json, local_hot_root))
     else:
         args.efficiency_json = str(Path(args.merge_model_path) / "efficiency_taskil_tta.json")
+    if args.result_csv:
+        args.result_csv = str(resolve_hot_path(args.result_csv, local_hot_root))
 
     cfg    = OmegaConf.load(args.config)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -193,6 +213,12 @@ if __name__ == "__main__":
 
     num_tasks   = cfg.training.num_tasks
     seq_dataset = Sequential_Generic_MIL_Dataset(cfg)
+    class_embeddings_full = (
+        build_class_embeddings(
+            device, seq_dataset.task_names, local_files_only=args.local_files_only
+        )
+        if args.framework != "adapt_slide" else None
+    )
 
     # task_prompts still needed for _quick_inference backbone forward
     # (task_il mode overrides pred_task but backbone still needs ps)
@@ -201,13 +227,21 @@ if __name__ == "__main__":
         task_prompts = task_prompts.flip(0)
 
     print("Loading TITAN base model ...")
-    base_model = AutoModel.from_pretrained("MahmoodLab/TITAN", trust_remote_code=True)
+    base_model = AutoModel.from_pretrained(
+        "MahmoodLab/TITAN",
+        trust_remote_code=True,
+        local_files_only=args.local_files_only,
+    )
     base_model = base_model.to(device)
 
     overall_baccs    = []
     overall_accs     = []
     all_acc_per_task = []
+    result_rows = []
+    fold_rows = []
     efficiency_params = None
+    framework_peak_vram_adapt_mb = 0.0
+    framework_peak_vram_eval_mb = 0.0
     total_timed_s = 0.0
     total_slides = 0
 
@@ -215,7 +249,10 @@ if __name__ == "__main__":
         torch.cuda.reset_peak_memory_stats(device)
     eval_wall_start = time.perf_counter()
 
-    for fold_id in tqdm(range(cfg.training.num_folds), desc="Folds"):
+    fold_end = cfg.training.num_folds if args.fold_end < 0 else min(args.fold_end, cfg.training.num_folds)
+    if not 0 <= args.fold_start < fold_end:
+        raise ValueError(f"Invalid fold range [{args.fold_start}, {fold_end})")
+    for fold_id in tqdm(range(args.fold_start, fold_end), desc="Folds"):
         fold = f"fold_{fold_id}"
 
         merge_path = Path(args.merge_model_path) / fold / "merged_final.pth"
@@ -236,26 +273,44 @@ if __name__ == "__main__":
 
         for task_id in range(num_tasks):
             # Build TTA model with fixed_task_id for this task
-            tta_model = MergeSlide_TTA(
-                backbone          = base_model.vision_encoder,
-                task_prompts      = task_prompts,
-                task_weights      = task_weights,
-                num_classes       = seq_dataset.num_classes,
-                device            = device,
-                mode              = "task_il",
-                fixed_task_id     = task_id,
-                param_scope       = args.tta_param_scope,
-                M                 = args.M,
-                K_sub             = args.K_sub,
-                top_ratio         = args.top_ratio,
-                alpha             = 0.0,   # always 0 for task_il
-                beta              = args.beta,
-                lr                = args.lr,
-                n_steps           = args.n_steps,
-                episodic          = args.episodic,
-                entropy_threshold = args.entropy_threshold,
-                select_mode       = args.select_mode,
-            )
+            if args.framework == "adapt_slide":
+                tta_model = MergeSlide_TTA(
+                    backbone=base_model.vision_encoder,
+                    task_prompts=task_prompts,
+                    task_weights=task_weights,
+                    num_classes=seq_dataset.num_classes,
+                    device=device,
+                    mode="task_il",
+                    fixed_task_id=task_id,
+                    param_scope=args.tta_param_scope,
+                    M=args.M,
+                    K_sub=args.K_sub,
+                    top_ratio=args.top_ratio,
+                    alpha=0.0,
+                    beta=args.beta,
+                    lr=args.lr,
+                    n_steps=args.n_steps,
+                    episodic=args.episodic,
+                    entropy_threshold=args.entropy_threshold,
+                    select_mode       = args.select_mode,
+                )
+            else:
+                start, end = seq_dataset.task_class_ranges[task_id]
+                tta_model = NaiveTTAFramework(
+                    backbone=base_model.vision_encoder,
+                    class_embeddings=class_embeddings_full[:, start:end + 1],
+                    device=device, framework=args.framework,
+                    M=args.M, K_sub=args.K_sub, n_steps=args.n_steps,
+                    lr=args.lr, param_scope=args.tta_param_scope,
+                    eata_entropy_ratio=args.eata_entropy_ratio,
+                    eata_d_margin=args.eata_d_margin,
+                    eata_fisher_alpha=args.eata_fisher_alpha,
+                    ema_alpha=args.ema_alpha,
+                    cotta_anchor_threshold=args.cotta_anchor_threshold,
+                    cotta_aug_views=args.cotta_aug_views,
+                    cotta_restore_prob=args.cotta_restore_prob,
+                    feature_noise_std=args.feature_noise_std,
+                )
             if efficiency_params is None:
                 efficiency_params = {
                     "updated_object": f"{args.tta_param_scope} backbone parameters",
@@ -265,7 +320,16 @@ if __name__ == "__main__":
                     "ln_layers": int(tta_model.num_ln_layers),
                 }
 
-            _, _, test_loader = seq_dataset.get_data_loaders(fold_id, task_id)
+            train_loader, _, test_loader = seq_dataset.get_data_loaders(fold_id, task_id)
+            if args.framework == "eata":
+                local_mapping = {task_id: {
+                    local: local for local in range(seq_dataset.num_classes[task_id])
+                }}
+                tta_model.compute_fisher(
+                    [(task_id, train_loader)],
+                    local_mapping,
+                    max_slides_per_task=args.eata_fisher_max_slides_per_task,
+                )
 
             results, preds_all, targets_all, task_elapsed = eval_task_taskil_tta(
                 test_loader  = test_loader,
@@ -282,9 +346,25 @@ if __name__ == "__main__":
             acc_per_task[task_id] = acc
             all_baccs.append(bacc)
             all_accs.append(acc)
+            result_rows.append({
+                "framework": args.framework,
+                "fold": fold_id,
+                "task_id": task_id,
+                "task_name": seq_dataset.task_names[task_id],
+                "bacc": bacc,
+                "acc": acc,
+                "elapsed_s": task_elapsed,
+            })
 
             n_adapted = tta_model.n_adapted
             n_total   = n_adapted + tta_model.n_skipped
+            if args.framework != "adapt_slide":
+                framework_peak_vram_adapt_mb = max(
+                    framework_peak_vram_adapt_mb, tta_model.peak_vram_adapt_mb
+                )
+                framework_peak_vram_eval_mb = max(
+                    framework_peak_vram_eval_mb, tta_model.peak_vram_eval_mb
+                )
             print(f"  Fold {fold_id} | {seq_dataset.task_names[task_id]}: "
                   f"BAcc={bacc*100:.4f}% Acc={acc*100:.4f}% "
                   f"adapted={n_adapted}/{n_total}")
@@ -294,6 +374,12 @@ if __name__ == "__main__":
         overall_baccs.append(np.mean(all_baccs))
         overall_accs.append(np.mean(all_accs))
         all_acc_per_task.append(acc_per_task)
+        fold_rows.append({
+            "framework": args.framework,
+            "fold": fold_id,
+            "bacc": float(np.mean(all_baccs)),
+            "acc": float(np.mean(all_accs)),
+        })
 
         print(f"[Fold {fold_id}] BAcc={np.mean(all_baccs)*100:.4f}% "
               f"Acc={np.mean(all_accs)*100:.4f}%")
@@ -303,6 +389,20 @@ if __name__ == "__main__":
           f" ({np.std(overall_baccs)*100:.4f}%)")
     print(f"Accuracy:     {np.mean(overall_accs)*100:.4f}%"
           f" ({np.std(overall_accs)*100:.4f}%)")
+
+    if args.result_csv:
+        result_path = Path(args.result_csv)
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        with result_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(result_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(result_rows)
+        fold_summary_path = result_path.with_name("taskil_fold_summary.csv")
+        with fold_summary_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(fold_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(fold_rows)
+        print(f"[INFO] Saved Task-IL results: {result_path}")
 
     print("\nAcc per task:")
     accs = {t: [] for t in range(num_tasks)}
@@ -319,7 +419,7 @@ if __name__ == "__main__":
         if device.type == "cuda" else 0.0
     )
     efficiency = {
-        "method": "MergeSlide-TTA",
+        "method": "MergeSlide-TTA" if args.framework == "adapt_slide" else f"{args.framework}-LN",
         "eval_setting": "task_il",
         "mode": "task_il",
         "param_scope": args.tta_param_scope,
@@ -342,11 +442,19 @@ if __name__ == "__main__":
         "time_per_slide_s": float(total_timed_s / max(total_slides, 1)),
         "end_to_end_throughput_slides_per_s": float(total_slides / max(total_timed_s, 1e-12)),
         "throughput_slides_per_s": float(total_slides / max(total_timed_s, 1e-12)),
-        "peak_vram_eval_mb": peak_vram_mb,
-        "peak_vram_adapt_mb": peak_vram_mb,
+        "peak_vram_eval_mb": (
+            framework_peak_vram_eval_mb if args.framework != "adapt_slide" else peak_vram_mb
+        ),
+        "peak_vram_adapt_mb": (
+            framework_peak_vram_adapt_mb if args.framework != "adapt_slide" else peak_vram_mb
+        ),
         "backprop": True,
         "source_free": True,
         "label_free": True,
+        "bacc_mean": float(np.mean(overall_baccs)),
+        "bacc_std": float(np.std(overall_baccs)),
+        "acc_mean": float(np.mean(overall_accs)),
+        "acc_std": float(np.std(overall_accs)),
         **(efficiency_params or {}),
     }
     efficiency_path = Path(args.efficiency_json)
