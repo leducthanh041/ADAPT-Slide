@@ -1,3 +1,152 @@
+_IND_EXTENSION_PROMPTS = {
+    "camelyon17": {
+        "negative": (
+            "lymph node without metastatic tumor cells",
+            "lymph node negative for breast carcinoma metastasis",
+            "tumor-free lymph node tissue",
+            "lymph node without evidence of metastatic carcinoma",
+        ),
+        "itc": (
+            "isolated tumor cells in a lymph node",
+            "lymph node containing isolated breast carcinoma cells",
+            "lymph node with isolated tumor cells",
+            "isolated tumor cells of breast carcinoma in lymph node tissue",
+        ),
+        "micro": (
+            "lymph node micrometastasis",
+            "micrometastatic breast carcinoma in a lymph node",
+            "lymph node with breast cancer micrometastasis",
+            "micrometastasis of breast carcinoma to a lymph node",
+        ),
+        "macro": (
+            "lymph node macrometastasis",
+            "macrometastatic breast carcinoma in a lymph node",
+            "lymph node with breast cancer macrometastasis",
+            "macrometastasis of breast carcinoma to a lymph node",
+        ),
+    },
+    "herohe": {
+        "Negative": (
+            "HER2-negative invasive breast carcinoma",
+            "HER2-negative invasive breast cancer",
+            "invasive breast carcinoma with negative HER2 status",
+            "invasive breast carcinoma, HER2-negative",
+        ),
+        "Positive": (
+            "HER2-positive invasive breast carcinoma",
+            "HER2-positive invasive breast cancer",
+            "invasive breast carcinoma with positive HER2 status",
+            "invasive breast carcinoma, HER2-positive",
+        ),
+    },
+    "bracs": {
+        "ADH": (
+            "atypical ductal hyperplasia",
+            "atypical ductal hyperplasia of the breast",
+            "breast atypical ductal hyperplasia",
+            "mammary atypical ductal hyperplasia",
+        ),
+        "DCIS": (
+            "ductal carcinoma in situ",
+            "ductal carcinoma in situ of the breast",
+            "breast ductal carcinoma in situ",
+            "mammary ductal carcinoma in situ",
+        ),
+        "FEA": (
+            "flat epithelial atypia",
+            "flat epithelial atypia of the breast",
+            "breast flat epithelial atypia",
+            "mammary flat epithelial atypia",
+        ),
+        "IC": (
+            "invasive breast carcinoma",
+            "invasive carcinoma of the breast",
+            "invasive mammary carcinoma",
+            "invasive breast cancer",
+        ),
+        "N": (
+            "normal breast tissue",
+            "normal mammary gland tissue",
+            "breast glandular tissue without lesions",
+            "histologically normal breast tissue",
+        ),
+        "PB": (
+            "pathological benign breast lesion",
+            "benign pathological lesion of the breast",
+            "benign pathological breast tissue",
+            "benign breast lesion other than usual ductal hyperplasia",
+        ),
+        "UDH": (
+            "usual ductal hyperplasia",
+            "usual ductal hyperplasia of the breast",
+            "breast usual ductal hyperplasia",
+            "mammary usual ductal hyperplasia",
+        ),
+    },
+    "ubc_ocean": {
+        "CC": (
+            "ovarian clear cell carcinoma",
+            "clear cell carcinoma of the ovary",
+            "clear cell ovarian carcinoma",
+            "ovarian carcinoma, clear cell type",
+        ),
+        "EC": (
+            "ovarian endometrioid carcinoma",
+            "endometrioid carcinoma of the ovary",
+            "endometrioid ovarian carcinoma",
+            "ovarian carcinoma, endometrioid type",
+        ),
+        "HGSC": (
+            "ovarian high-grade serous carcinoma",
+            "high-grade serous carcinoma of the ovary",
+            "high-grade serous ovarian carcinoma",
+            "ovarian serous carcinoma, high-grade type",
+        ),
+        "LGSC": (
+            "ovarian low-grade serous carcinoma",
+            "low-grade serous carcinoma of the ovary",
+            "low-grade serous ovarian carcinoma",
+            "ovarian serous carcinoma, low-grade type",
+        ),
+        "MC": (
+            "ovarian mucinous carcinoma",
+            "mucinous carcinoma of the ovary",
+            "mucinous ovarian carcinoma",
+            "ovarian carcinoma, mucinous type",
+        ),
+    },
+}
+
+
+def extension_class_labels(task):
+    return tuple(_IND_EXTENSION_PROMPTS[task])
+
+
+def benchmark_class_prompts(task, labels):
+    """Return the user-supplied prompt groups in dataset class-ID order."""
+    groups = _IND_EXTENSION_PROMPTS[task]
+    labels = tuple(labels)
+    if len(labels) != len(groups) or set(labels) != groups.keys():
+        raise ValueError(f"{task}: unexpected class labels {labels}")
+    return [list(groups[label]) for label in labels], brca_prompts()[1]
+
+
+def camelyon17_prompts():
+    return benchmark_class_prompts("camelyon17", extension_class_labels("camelyon17"))
+
+
+def herohe_prompts():
+    return benchmark_class_prompts("herohe", extension_class_labels("herohe"))
+
+
+def bracs_prompts():
+    return benchmark_class_prompts("bracs", extension_class_labels("bracs"))
+
+
+def ubc_ocean_prompts():
+    return benchmark_class_prompts("ubc_ocean", extension_class_labels("ubc_ocean"))
+
+
 def brca_prompts():
     prompts = [
         # Labels

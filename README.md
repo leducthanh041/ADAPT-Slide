@@ -1,16 +1,8 @@
 # ADAPT-Slide
 
-**ADAPT-Slide: Anchored Dual-Level Adaptation with Prompt and Normalization Tuning for Continual Model Merging in Whole-Slide Image Analysis**
-
 ADAPT-Slide is a test-time adaptation framework for continual model merging in whole-slide image (WSI) analysis. It extends the MergeSlide inference pipeline by adapting the merged slide aggregator at test time while keeping the continual merging structure stable.
 
-The default method updates only selected LayerNorm affine parameters in the TITAN slide aggregator. Merged weights, merge coefficients, class-aware prompts, task-level prompts, and the text encoder remain frozen unless an experimental branch explicitly enables otherwise.
-
-## Overview
-
-![Overview of ADAPT-Slide compared with TTA-guided model merging methods.](figures/overview.png)
-
-![The full ADAPT-Slide framework is provided as a vector figure.](figures/framework.png)
+Only LayerNorm affine parameters in the TITAN slide aggregator are updated. Other merged weights, merge coefficients, class-aware prompts, and the text encoder remain frozen.
 
 ## Requirements
 
@@ -45,6 +37,8 @@ The experiments use six TCGA WSI tasks:
 - TCGA-TGCT
 - TCGA-CESC
 
+The IND setting adds CAMELYON17, HEROHE, BRACS, and UBC-OCEAN. The OOD setting adds CAMELYON17 and HEROHE.
+
 The WSI preprocessing and feature preparation pipeline follows the notebook:
 
 ```text
@@ -59,34 +53,23 @@ The implementation contains three main stages:
 
 1. **Task-specific finetuning**: train one slide-level model per task.
 2. **Continual model merging**: merge task-specific models into a unified model following the MergeSlide-style continual merging protocol.
-3. **Test-time adaptation**: during inference, adapt the merged model with confidence-filtered dual-level objectives while updating only LayerNorm affine parameters by default.
+3. **Test-time adaptation**: predict directly across all seen classes. Adapt LayerNorm affine parameters by minimizing class entropy on low-entropy sub-bags, with an L2 penalty toward the merged checkpoint.
 
-Main entrypoints:
+The Class-IL entrypoints are `eval_mergeslide.py` (baseline) and `eval_adapt_slide.py` (with adaptation). The experiment scripts below write per-fold results and aggregate metrics:
 
 ```bash
-# Task-specific finetuning
-bash scripts/finetune.sh
-
-# Continual model merging
-bash scripts/mergemodel.sh
-
-# Class-IL TTA inference
-bash scripts/test_classIL_tta.sh
-
-# Task-IL TTA inference
-bash scripts/test_taskIL_tta.sh
+bash scripts/extended_tasks/run_ood8_forward_gpu1.sh all
+bash scripts/extended_tasks/run_ind10_continual_gpu3.sh
+bash scripts/extended_tasks/run_ind10_reverse.sh all
 ```
-
-The Class-IL TTA script supports both TCP routing and naive Class-IL inference modes. Task-IL uses the known task identity and does not optimize TCP routing.
 
 ## Method Summary
 
 ADAPT-Slide uses:
 
 - confidence-filtered sub-bag selection;
-- class-level and task-level entropy guidance;
+- class-level entropy minimization;
 - anchored regularization toward pre-TTA LayerNorm parameters;
-- optional EMA teacher and task-prompt memory in the experimental prompt-adaptation branch;
 - continual adaptation across slides by default.
 
 The core research setting keeps adaptation lightweight and localized to normalization parameters, which reduces the risk of disrupting the merged model while improving robustness under domain shift.

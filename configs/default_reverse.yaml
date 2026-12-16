@@ -46,6 +46,5 @@ dataloader:
   num_workers: 4      # Increase for faster loading; reduce for constrained environments.
 
 paths:
-  task_prompts: "./task_prompts.pt"
   finetuned_checkpoints: "./checkpoints/finetuned_reverse"
   merged_checkpoints: "./checkpoints/merged_reverse"

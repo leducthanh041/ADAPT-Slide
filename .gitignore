@@ -56,7 +56,6 @@ merged_weight_opcm_random_sampling_*.pth
 *.ckpt
 *.pth
 *.pt
-!task_prompts.pt
 
 # ---------------------------------------------------------------------------
 # Temporary files, archives, and NFS leftovers
@@ -99,6 +98,11 @@ log/
 old_code_tta/
 old_scripts_tta/
 old_code_mergeslide/
+/adapt-slide_old/
+/backup_checkpoint/
+/legacy_adapt_slide_tests/
+/scripts/legacy_6_tasks/
+/Khoaluan/
 related_work/
 checkpoints_nfs_backup_*/
 docs_old/

@@ -17,10 +17,13 @@ from tqdm import tqdm
 
 from adapt_slide.constants import NUM_TASKS, NUM_CLASSES, TASK_CLASS_RANGES, K_PATCHES, TITAN_PS_ARG, TASK_NAMES
 from adapt_slide.checkpoint_mirror import save_checkpoint_with_mirror
-from adapt_slide.datasets import Sequential_Generic_MIL_Dataset
+from adapt_slide.datasets import (
+    IND_EXTENSION_TASKS, Sequential_Generic_MIL_Dataset,
+    build_ind_extension_dataset, build_ind_stream,
+)
 from adapt_slide.model import build_model, build_prompt_classifier, cosine_lr, EarlyStopping
+from adapt_slide.prompts_zeroshot import benchmark_class_prompts
 from adapt_slide.utils import seed_torch
-
 
 def format_bytes(num_bytes: int) -> str:
     """Format bytes as GiB for readable GPU memory logs."""
@@ -83,6 +86,7 @@ def train_one_task(
     lr_scheduler = cosine_lr(optimizer, lr, int(total_steps * 0.1), total_steps)
     loss_fn = nn.CrossEntropyLoss()
     scaler  = torch.cuda.amp.GradScaler()
+    amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
     early_stopping = EarlyStopping(patience=2, verbose=True)
 
     step = 0
@@ -94,14 +98,11 @@ def train_one_task(
 
         for features, coords, label in tqdm(train_loader, leave=False):
             lr_scheduler(step)
-            features = features.to(device)
-            coords   = coords.long().to(device)
-
             # Random patch sampling
             idx      = torch.randperm(features.shape[0])[:K_PATCHES]
-            features, coords = features[idx], coords[idx]
+            features, coords = features[idx].to(device), coords[idx].long().to(device)
 
-            with torch.cuda.amp.autocast(dtype=torch.bfloat16):
+            with torch.cuda.amp.autocast(dtype=amp_dtype):
                 logits = model(features, coords, ps)
                 loss   = loss_fn(logits, label.to(device))
 
@@ -123,11 +124,11 @@ def train_one_task(
         if epoch > 1:
             model.eval()
             v_preds, v_targets, v_loss = [], [], 0.0
-            with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.bfloat16):
+            with torch.no_grad(), torch.cuda.amp.autocast(dtype=amp_dtype):
                 for features, coords, labels in val_loader:
                     idx = torch.randperm(features.shape[0])[:K_PATCHES]
-                    features = features.to(device)[idx]
-                    coords   = coords.long().to(device)[idx]
+                    features = features[idx].to(device)
+                    coords   = coords[idx].long().to(device)
                     logits   = model(features, coords, ps)
                     v_loss  += loss_fn(logits, labels.to(device)).item()
                     v_preds.append(logits.argmax(1).cpu().numpy())
@@ -166,31 +167,66 @@ if __name__ == "__main__":
                         help="Override checkpoints path from config")
     parser.add_argument("--fold_start", type=int, default=0)
     parser.add_argument("--fold_end",   type=int, default=10)
+    parser.add_argument("--ind_extension", choices=IND_EXTENSION_TASKS)
+    parser.add_argument("--extension-setting", choices=("ind", "ood"), default="ind")
+    parser.add_argument("--features", help="TITAN patch feature root for the selected IND extension")
+    parser.add_argument("--benchmark_root", type=Path, help="Benchmark dataset root for BRACS and UBC-OCEAN")
+    parser.add_argument("--check_data_only", action="store_true", help="Check extension dataset splits and prompt order without CUDA")
     args = parser.parse_args()  # ← parse ONCE, outside fold loop
 
     cfg    = OmegaConf.load(args.config)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.ind_extension:
+        if not args.features:
+            parser.error("--ind_extension requires --features")
+        if args.ind_extension in IND_EXTENSION_TASKS[2:] and not args.benchmark_root:
+            parser.error("BRACS and UBC-OCEAN require --benchmark_root")
+        dataset, split_dir, labels = build_ind_extension_dataset(
+            cfg, args.ind_extension, args.features, args.benchmark_root,
+            setting=args.extension_setting)
+        prompts, templates = benchmark_class_prompts(args.ind_extension, labels)
+        print(f"{args.ind_extension} frozen class prompts: {dict(zip(labels, prompts))}", flush=True)
+        for fold in range(args.fold_start, args.fold_end):
+            subsets = dataset.return_splits(from_id=False, csv_path=split_dir / f"splits_{fold}.csv")
+            print(f"Fold {fold}: train/val/test = {tuple(map(len, subsets))}", flush=True)
+    if args.check_data_only:
+        if not args.ind_extension:
+            parser.error("--check_data_only requires --ind_extension")
+        raise SystemExit(0)
+    device = require_cuda_device()
     print_gpu_vram("startup", device)
     seed_torch(device, cfg.training.seed)
 
     save_dir = args.save_dir or cfg.paths.finetuned_checkpoints
 
     # Build prompt classifier ONCE (expensive — loads TITAN text encoder)
-    print("Building prompt classifier ...")
-    classifier, _ = build_prompt_classifier(str(device))
-    print_gpu_vram("after_prompt_classifier", device)
+    if args.ind_extension:
+        if not args.features or not args.save_dir:
+            parser.error("--ind_extension requires --features and an explicit staging --save_dir")
+        checkpoint_id = IND_EXTENSION_TASKS.index(args.ind_extension)
+        for fold in range(args.fold_start, args.fold_end):
+            path = Path(save_dir) / f"fold_{fold}" / f"task_{checkpoint_id}.pt"
+            if path.exists():
+                parser.error(f"Refusing to overwrite {path}; select only untrained folds")
+        seq_dataset = build_ind_stream(cfg, args.ind_extension, dataset, split_dir, len(labels))
+        from transformers import AutoModel
 
-    seq_dataset = Sequential_Generic_MIL_Dataset(cfg)
+        titan = AutoModel.from_pretrained("MahmoodLab/TITAN", trust_remote_code=True).to(device).eval()
+        with torch.autocast("cuda", torch.float16), torch.no_grad():
+            classifier = titan.zero_shot_classifier(prompts, templates, device=str(device))
+        del titan
+        if classifier.ndim != 2 or classifier.shape[1] != len(labels):
+            raise RuntimeError(f"Unexpected classifier shape: {tuple(classifier.shape)}")
+        task_ids = [0]
+    else:
+        classifier, _ = build_prompt_classifier(str(device))
+        seq_dataset = Sequential_Generic_MIL_Dataset(cfg)
+        task_ids = range(NUM_TASKS)
+    print_gpu_vram("after_prompt_classifier", device)
 
     for fold_id in range(args.fold_start, args.fold_end):
         print(f"\n{'='*50}\nFold {fold_id}\n{'='*50}")
 
-        for task_id in range(NUM_TASKS):
-            task_names = (
-                list(reversed(TASK_NAMES))
-                if getattr(cfg.dataset, 'order', 'forward') == 'reverse'
-                else TASK_NAMES
-            )
+        for task_id in task_ids:
             print(f"\n--- Task {task_id} ({seq_dataset.task_names[task_id]}) ---")
             print_gpu_vram(f"before_task_{task_id}", device)
             train_loader, val_loader, _ = seq_dataset.get_data_loaders(fold_id, task_id)
@@ -214,7 +250,8 @@ if __name__ == "__main__":
             )
             elapsed = time.time() - t0
 
-            ckpt_path, mirror_path = save_checkpoint(model, save_dir, fold_id, task_id)
+            output_id = checkpoint_id if args.ind_extension else task_id
+            ckpt_path, mirror_path = save_checkpoint(model, save_dir, fold_id, output_id)
             if mirror_path is not None:
                 print(f"Saved: {ckpt_path} | Mirror: {mirror_path} | Time: {elapsed:.1f}s")
             else:
