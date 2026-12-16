@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from adapt_slide.constants import TOTAL_CLASSES
 
 
-DEFAULT_ENTRYPOINT = PROJECT_ROOT / "test_classIL_task_prompt.py"
+DEFAULT_ENTRYPOINT = PROJECT_ROOT / "eval_mergeslide.py"
 GLOBAL_CLASS_LABELS = list(range(TOTAL_CLASSES))
 
 
@@ -86,6 +86,10 @@ def _patch_datasets() -> None:
         label = self.slide_data["label"][idx]
         stem = slide_id.split(".svs")[0]
         h5_path = os.path.join(self.data_dir, "h5_files", f"{stem}.h5")
+        if not os.path.isfile(h5_path):
+            alternate = os.path.join(self.data_dir, "features_conch_v15", f"{stem}.h5")
+            if os.path.isfile(alternate):
+                h5_path = alternate
         pt_path = os.path.join(self.data_dir, "pt_files", f"{stem}.pt")
 
         coords, features = _load_features_pt_first(h5_path, pt_path, slide_id)

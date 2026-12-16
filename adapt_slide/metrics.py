@@ -1,4 +1,37 @@
 import numpy as np
+from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+
+
+def class_il_scores(targets, probabilities):
+    """Compute ACC and macro recall over classes present in the evaluation set."""
+    predictions = probabilities.argmax(axis=1)
+    return {
+        "acc": float((targets == predictions).mean()),
+        "bacc": float(recall_score(targets, predictions, labels=np.unique(targets),
+                                   average="macro", zero_division=0)),
+    }
+
+
+def class_il_fold_metrics(targets, probabilities, class_labels):
+    """Compute pooled scores and per-class rows in global classifier order."""
+    classes = np.arange(len(class_labels))
+    predictions = probabilities.argmax(axis=1)
+    recalls = recall_score(targets, predictions, labels=classes, average=None, zero_division=0)
+    precisions = precision_score(targets, predictions, labels=classes, average=None, zero_division=0)
+    rows = []
+    for index, label in enumerate(class_labels):
+        positive = targets == index
+        support = int(positive.sum())
+        auc = roc_auc_score(positive, probabilities[:, index]) if 0 < support < len(targets) else None
+        rows.append((label, support, precisions[index], recalls[index], auc))
+
+    pooled = class_il_scores(targets, probabilities)
+    return {
+        "pooled_acc": pooled["acc"],
+        "pooled_bacc": pooled["bacc"],
+        "macro_f1": float(f1_score(targets, predictions, average="macro", zero_division=0)),
+        "weighted_f1": float(f1_score(targets, predictions, average="weighted", zero_division=0)),
+    }, rows
 
 
 def forgetting(results: list[list[float]]) -> float:
@@ -35,6 +68,18 @@ def backward_transfer(results: list[list[float]]) -> float:
     n_rows = len(results)   # = NUM_TASKS - 1
     bwt = [results[-1][i] - results[i][i] for i in range(n_rows)]
     return float(np.mean(bwt))
+
+
+def continual_class_il_scores(acc, counts):
+    """Match the legacy prefix protocol: WSI-weighted ACC within each stage."""
+    rows = [row[:i + 1].tolist() for i, row in enumerate(acc)]
+    return {
+        "macc_acc": float(np.mean([
+            np.average(row, weights=counts[i, :i + 1]) for i, row in enumerate(rows)
+        ])),
+        "fgt_acc": forgetting([row.copy() for row in rows]),
+        "bwt_acc": backward_transfer(rows),
+    }
 
 
 def pad_numpy_arrays(arrays: list[np.ndarray],

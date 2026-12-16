@@ -26,10 +26,10 @@ class CustomSequential(nn.Module):
         return self.mlp(x)
 
 
-def build_model(task_id: int, num_classes: int, prompt_classifier: torch.Tensor,
+def build_model(task_id: int, num_classes: int, prompt_classifier: torch.Tensor | None,
                 classifier_class_ranges: dict, device: str) -> CustomSequential:
     """
-    Load a fresh TITAN model and attach a prompt-initialized, frozen MLP head.
+    Load TITAN with a trainable linear head, or a frozen head when prompts are supplied.
 
     Args:
         task_id: Index of the current task (0-based).
@@ -39,12 +39,14 @@ def build_model(task_id: int, num_classes: int, prompt_classifier: torch.Tensor,
         device: Target device string.
 
     Returns:
-        CustomSequential model with frozen MLP.
+        CustomSequential model with a task-specific linear head.
     """
     titan = AutoModel.from_pretrained("MahmoodLab/TITAN", trust_remote_code=True)
     titan = titan.to(device)
 
     mlp = nn.Linear(EMBED_DIM, num_classes).to(device)
+    if prompt_classifier is None:
+        return CustomSequential(titan, mlp).to(device)
     mlp.bias.data.zero_()
 
     # Init MLP weights from prompt prototypes (frozen — never updated during training)

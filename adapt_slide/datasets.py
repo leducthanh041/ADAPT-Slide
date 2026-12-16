@@ -1,5 +1,6 @@
 from abc import abstractmethod
 from argparse import Namespace
+from pathlib import Path
 from torch import nn as nn
 from torchvision.transforms import transforms
 from torch.utils.data import DataLoader
@@ -19,6 +20,9 @@ import torch.nn.functional as F
 import numpy as np
 from typing import Tuple
 from adapt_slide.constants import get_order_constants, CLASSIFIER_CLASS_RANGES_FORWARD
+from adapt_slide.prompts_zeroshot import extension_class_labels
+
+IND_EXTENSION_TASKS = ("camelyon17", "herohe", "bracs", "ubc_ocean")
 
 
 def get_wsi_loader_kwargs(config_workers: int = 0) -> dict:
@@ -790,6 +794,153 @@ class Sequential_Generic_MIL_Dataset(ContinualDataset):
       # Classifier ranges stay in forward order for prompt-classifier initialization.
       self.classifier_class_ranges = dict(CLASSIFIER_CLASS_RANGES_FORWARD)
         
+class BenchmarkINDExtensionDataset:
+    def __init__(self, root, task, features):
+        self.ocean = task == "ubc_ocean"
+        self.features = Path(features)
+        self.split_dir = root / "split" / f"task_{task}"
+        if self.ocean:
+            source = pd.read_csv(root / "UBC-OCEAN" / "train.csv", dtype={"image_id": str})
+            self.excluded = set(source.loc[source["is_tma"].eq(True), "image_id"]) | {"41"}
+            source = source.rename(columns={"image_id": "slide_id"})
+        else:
+            source = pd.read_csv(root / "BRCAS" / "bracs_final_preprocessed_valid_only.csv",
+                                 dtype={"slide_id": str})
+            self.excluded = set()
+        source = source.loc[~source["slide_id"].isin(self.excluded), ["slide_id", "label"]].copy()
+        self.labels = sorted(source["label"].unique())
+        self.num_classes = len(self.labels)
+        source["label"] = source["label"].map({label: i for i, label in enumerate(self.labels)})
+        self.rows = source.set_index("slide_id", verify_integrity=True)
+        print(f"{task} label order: {self.labels}", flush=True)
+
+    def return_splits(self, from_id=False, csv_path=None):
+        splits = pd.read_csv(csv_path, dtype=str)
+        seen = set()
+        result = []
+        for key in ("train", "val", "test"):
+            ids = splits[key].dropna().str.strip()
+            if self.ocean:
+                ids = ids.str.replace(r"\.0$", "", regex=True)
+            ids = ids[~ids.isin(self.excluded)].tolist()
+            if not ids or len(set(ids)) != len(ids) or seen.intersection(ids):
+                raise ValueError(f"{csv_path}: empty or overlapping {key} split")
+            seen.update(ids)
+            if unknown := set(ids).difference(self.rows.index):
+                raise ValueError(f"{csv_path}: unknown {key} IDs: {sorted(unknown)[:10]}")
+            missing = [sid for sid in ids if not any(
+                (self.features / folder / f"{sid}.h5").is_file()
+                for folder in ("h5_files", "features_conch_v15")
+            )]
+            if missing:
+                raise FileNotFoundError(f"{csv_path}: {len(missing)} missing {key} features: {missing[:10]}")
+            rows = self.rows.loc[ids].reset_index()
+            result.append(Generic_Split(rows, data_dir=str(self.features), num_classes=self.num_classes))
+        return tuple(result)
+
+
+def build_ind_stream(cfg, task, dataset, split_dir, num_classes):
+    stream = Sequential_Generic_MIL_Dataset.__new__(Sequential_Generic_MIL_Dataset)
+    stream.batch_size, stream.num_workers = cfg.dataloader.batch_size, cfg.dataloader.num_workers
+    stream.datasets, stream.split_dirs = [dataset], [split_dir]
+    stream.num_classes, stream.task_names = [num_classes], [task]
+    stream.classifier_class_ranges, stream.test_loaders = {0: [0, num_classes - 1]}, []
+    return stream
+
+
+class INDExtensionDataset(Generic_MIL_Dataset):
+    def get_split_from_df(self, all_splits, split_key="train"):
+        ids = all_splits[split_key].dropna()
+        rows = self.slide_data[self.slide_data["slide_id"].isin(ids)].reset_index(drop=True)
+        if rows.empty or len(rows) != len(ids):
+            raise ValueError(f"{split_key}: matched {len(rows)} of {len(ids)} slide IDs")
+        return Generic_Split(rows, data_dir=self.data_dir, num_classes=self.num_classes)
+
+
+class HeroheSplit:
+    def __init__(self, rows, feature_paths):
+        self.rows = rows
+        self.paths = [feature_paths[sid] for sid in rows["slide_id"]]
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, index):
+        with h5py.File(self.paths[index], "r") as file:
+            features, coords = file["features"][:], file["coords"][:]
+        if features.shape[0] != coords.shape[0]:
+            raise ValueError(f"Feature/coordinate mismatch: {self.paths[index]}")
+        return torch.from_numpy(features), torch.from_numpy(coords), int(self.rows.iloc[index]["label"])
+
+
+class HeroheDataset(INDExtensionDataset):
+    def __init__(self, root, **kwargs):
+        super().__init__(data_dir=str(root), **kwargs)
+        self.feature_paths = {}
+        for prefix, partition in (("train", "Training_herohe"), ("test", "Test_herohe")):
+            folder = root / partition / "10x_256px_0px_overlap/features_conch_v15"
+            for path in folder.glob("*.h5"):
+                self.feature_paths[f"{prefix}_{path.stem}"] = path
+
+    def get_split_from_df(self, all_splits, split_key="train"):
+        split = super().get_split_from_df(all_splits, split_key)
+        return HeroheSplit(split.slide_data, self.feature_paths)
+
+
+def build_ind_extension_dataset(cfg, task, features, benchmark_root=None, *, setting="ind"):
+    if setting not in ("ind", "ood"):
+        raise ValueError(f"Unknown dataset setting: {setting}")
+    if task in IND_EXTENSION_TASKS[2:]:
+        if setting != "ind":
+            raise ValueError(f"No OOD protocol configured for {task}")
+        dataset = BenchmarkINDExtensionDataset(benchmark_root, task, features)
+        return dataset, dataset.split_dir, dataset.labels
+
+    labels = extension_class_labels(task)
+    annotation = "wsi_dataset_annotation_cross_sites" if setting == "ood" else "wsi_dataset_annotation"
+    split_dir = Path(cfg.dataset.root) / annotation / task
+    options = dict(csv_path=str(split_dir / f"{task}.csv"), print_info=False,
+                   label_dict={label: idx for idx, label in enumerate(labels)}, label_col="label")
+    if task == "herohe":
+        dataset = HeroheDataset(Path(features), **options)
+    else:
+        dataset = INDExtensionDataset(data_dir=features, **options)
+    return dataset, split_dir, labels
+
+
+def build_ind10_tasks(cfg, benchmark_root):
+    return build_extended_forward_tasks(cfg, benchmark_root, "ind")
+
+
+def build_extended_forward_tasks(cfg, benchmark_root, setting):
+    """Return IND10 or OOD8 datasets in forward merge order."""
+    if cfg.dataset.order != "forward":
+        raise ValueError("Extended evaluation requires the forward dataset order")
+    annotation = "wsi_dataset_annotation_cross_sites" if setting == "ood" else "wsi_dataset_annotation"
+    if any(Path(cfg.dataset[name].splits).parent.name != annotation
+           for name in ("brca", "rcc", "nsclc", "esca", "tgct", "cesc")):
+        raise ValueError(f"Expected TCGA split paths under {annotation}")
+    benchmark = Path(benchmark_root)
+    feature_roots = (
+        benchmark / "CAMELYON17/All/10x_256px_0px_overlap",
+        Path(cfg.dataset.root) / "HEROHE",
+        benchmark / "BRCAS/10x_256px_0px_overlap/features_conch_v15",
+        benchmark / "UBC-OCEAN/ubc-ocean/mag10_all/10x_256px_0px_overlap",
+    )
+    tasks = []
+    limit = 2 if setting == "ood" else len(IND_EXTENSION_TASKS)
+    for name, features in zip(IND_EXTENSION_TASKS[:limit], feature_roots[:limit], strict=True):
+        dataset, split_dir, labels = build_ind_extension_dataset(
+            cfg, name, str(features), benchmark, setting=setting)
+        tasks.append((name.upper(), dataset, split_dir, labels))
+    tcga = Sequential_Generic_MIL_Dataset(cfg)
+    for name, dataset, split_dir, count in zip(
+        tcga.task_names, tcga.datasets, tcga.split_dirs, tcga.num_classes, strict=True,
+    ):
+        tasks.append((name, dataset, split_dir, [f"class_{i}" for i in range(count)]))
+    return tasks
+
+
 if __name__ == '__main__':
     seq_dataset = Sequential_Generic_MIL_Dataset()
     fold = 0

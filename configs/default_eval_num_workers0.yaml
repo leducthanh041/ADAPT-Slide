@@ -46,6 +46,5 @@ dataloader:
   num_workers: 0
 
 paths:
-  task_prompts: "./task_prompts.pt"
   finetuned_checkpoints: "./checkpoints/finetuned"
   merged_checkpoints: "./checkpoints/merged"
