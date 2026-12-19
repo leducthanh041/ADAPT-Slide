@@ -61,15 +61,45 @@ def predict(backbone, classifier, dataset, offset, device, seed, description, li
         start = time.perf_counter()
         idx = torch.randperm(features.shape[0], generator=rng)[:K_PATCHES]
         features, coords = features[idx].to(device).float(), coords[idx].to(device).long()
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            z = backbone(features, coords, ps)
-        logits = classifier(z.float()) if callable(classifier) else z.float() @ classifier
-        if adapt is not None:
-            logits = adapt(features, coords, ps, logits)
+        if hasattr(adapt, "forward_and_adapt"):
+            logits = adapt.forward_and_adapt(features, coords, ps)
+        else:
+            with torch.autocast("cuda", dtype=torch.bfloat16,
+                                enabled=device.type == "cuda" and torch.cuda.get_device_capability()[0] >= 8):
+                z = backbone(features, coords, ps)
+            logits = classifier(z.float()) if callable(classifier) else z.float() @ classifier
+            if adapt is not None:
+                logits = adapt(features, coords, ps, logits)
         probabilities.append(logits.softmax(dim=1).cpu())
         ys.append(label + offset)
         elapsed += time.perf_counter() - start
     return torch.cat(ys).numpy(), torch.cat(probabilities).numpy(), elapsed
+
+
+def save_progress(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, allow_nan=False))
+    tmp.replace(path)
+
+
+def fit_target(adapt, splits, seed, limit):
+    """Only transductive adapters see the unlabeled prefix before scoring."""
+    if not hasattr(adapt, "fit_unlabeled"):
+        return 0.
+    def samples():
+        for task, split in enumerate(splits):
+            data = split[2]
+            if limit:
+                data = torch.utils.data.Subset(data, range(min(len(data), limit)))
+            rng = torch.Generator().manual_seed(seed + task)
+            for x, coords, _ in DataLoader(data, batch_size=1, shuffle=False, collate_fn=collate_MIL):
+                if not len(x):
+                    raise ValueError("Empty WSI")
+                idx = torch.randperm(len(x), generator=rng)[:K_PATCHES]
+                yield x[idx].float(), coords[idx].long()
+    start = time.perf_counter()
+    adapt.fit_unlabeled(samples())
+    return time.perf_counter() - start
 
 
 def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device, adapter, seed, fold):
@@ -78,6 +108,17 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
     logs = []
     for stage in range(n):
         fold_name = f"fold_{fold}"
+        progress = args.output_dir / fold_name / f"stage_{stage}.json"
+        if args.baseline and progress.exists():
+            rows = json.loads(progress.read_text())
+            if [r["test_task"] for r in rows] != names[:stage + 1]:
+                raise ValueError(f"Invalid stage cache: {progress}")
+            for task, row in enumerate(rows):
+                for key in matrices:
+                    matrices[key][stage, task] = row["n_test" if key == "count" else key]
+            logs.extend(rows)
+            print(f"[Resume] {fold_name} stage={stage + 1} complete")
+            continue
         if stage == 0:
             ckpt = args.finetuned_checkpoints / fold_name / "task_0.pt"
         else:
@@ -93,6 +134,7 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
         head = classifier[:, :offsets[stage + 1]]
         adapt = adapter(backbone, head, args, seed) if adapter else None
         print(f"[Fold {fold}] stage={stage + 1}/{n} checkpoint={ckpt}", flush=True)
+        fit_s = fit_target(adapt, splits[:stage + 1], seed, args.max_slides_per_split)
         for task in range(stage + 1):
             y, p, elapsed = predict(backbone, head, splits[task][2], offsets[task], device,
                                     seed + task, names[task], args.max_slides_per_split, adapt)
@@ -101,14 +143,19 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
                 matrices[key][stage, task] = value
             event = {"stage": stage + 1, "test_task": names[task], **scores,
                      "n_test": len(y), "eval_s": elapsed}
+            if fit_s:
+                event["fit_s"] = fit_s if task == 0 else 0.
+                event["eval_s"] += event["fit_s"]
             logs.append(event)
             print(json.dumps(event), flush=True)
+        if args.baseline:
+            save_progress(progress, logs[-(stage + 1):])
         if adapt:
             print(json.dumps({"stage": stage + 1, "adaptation": adapt.diagnostics()}), flush=True)
         del adapt
 
     folder = args.output_dir / f"fold_{fold}"
-    folder.mkdir()
+    folder.mkdir(exist_ok=bool(args.baseline))
     for name, matrix in matrices.items():
         with (folder / f"{name}_matrix.csv").open("w", newline="") as handle:
             writer = csv.writer(handle)
@@ -120,6 +167,14 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
         writer.writeheader()
         writer.writerows(logs)
     return {"fold": fold, **continual_class_il_scores(matrices["acc"], matrices["count"])}
+
+
+def save_classification_summary(output_dir, results, limit):
+    summary = {}
+    for key in ("acc", "bacc", "pooled_acc", "pooled_bacc", "macro_f1", "weighted_f1", "eval_s"):
+        values = [row[key] for row in results]
+        summary[key] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
+    save_progress(output_dir / "summary.json", dict(summary=summary, folds=results, smoke_limit=limit))
 
 
 def report_prefixes(output_dir, results, limit, *, print_table):
@@ -145,14 +200,17 @@ def load_task_head(path, n_classes, device):
     bias = state["mlp.bias"].to(device=device, dtype=torch.float32)
     if weight.ndim != 2 or weight.shape[0] != n_classes or bias.shape != (n_classes,):
         raise ValueError(f"{path}: head does not match the task label space")
-    return lambda z: torch.nn.functional.linear(z, weight, bias)
+    def linear(z):
+        return torch.nn.functional.linear(z, weight, bias)
+    linear.weight, linear.bias = weight, bias
+    return linear
 
 
-def main(adapter=None, *, task_il=False):
+def main(adapter=None, *, task_il=False, argv=None, baseline=None):
     parser = argparse.ArgumentParser(description=adapter.__doc__ if adapter else __doc__)
     parser.add_argument("--setting", choices=("ind", "ood"), default="ind")
     parser.add_argument("--order", choices=("forward", "reverse"), default="forward",
-                        help="Extended task order; reverse is supported for IND10 Class-IL")
+                        help="Extended task order; reverse is supported for IND10")
     parser.add_argument("--config")
     parser.add_argument("--benchmark-root", type=Path, required=True)
     parser.add_argument("--merge-model-path", type=Path)
@@ -165,13 +223,20 @@ def main(adapter=None, *, task_il=False):
     parser.add_argument("--check-data-only", action="store_true")
     if adapter:
         adapter.add_arguments(parser)
-    args = parser.parse_args()
-    if args.order == "reverse" and (args.setting != "ind" or task_il):
-        parser.error("Reverse order currently supports IND10 Class-IL only")
-    if task_il and (args.setting != "ind" or args.prefix):
-        parser.error("Task-IL currently supports final checkpoint evaluation on IND10 only")
+    args = parser.parse_args(argv)
+    args.baseline = baseline
+    supported_tta = ("NUFILT+ADAPT-Slide", "DOP+ADAPT-Slide",
+                     "MergeSlide+SHOT++-LN", "NUFILT+SHOT++-LN", "DOP+SHOT++-LN",
+                     "MergeSlide+TENT-LN", "NUFILT+TENT-LN", "DOP+TENT-LN")
+    if baseline and (args.merge_model_path is None or (adapter and (task_il or baseline not in supported_tta))):
+        parser.error("Expected explicit merge checkpoints and a supported evaluation mode")
+    if args.order == "reverse" and args.setting != "ind":
+        parser.error("Reverse order requires IND10")
+    if task_il and args.prefix:
+        parser.error("Task-IL requires final checkpoint evaluation")
     if task_il and args.finetuned_checkpoints is None:
-        args.finetuned_checkpoints = Path("checkpoint_mapping_ind10_forward")
+        args.finetuned_checkpoints = Path("checkpoint_mapping_ood8_forward" if args.setting == "ood"
+                                         else f"checkpoint_mapping_ind10_{args.order}")
     if args.prefix and not args.finetuned_checkpoints:
         parser.error("--prefix requires --finetuned-checkpoints")
     if args.config is None:
@@ -202,7 +267,8 @@ def main(adapter=None, *, task_il=False):
     offsets = np.cumsum([0, *counts]).tolist()
     if offsets[-1] != (19 if args.setting == "ood" else 31):
         raise ValueError(f"Unexpected number of global classes: {offsets[-1]}")
-    print(f"[Run] setting={args.setting} order={args.order} method={'ADAPT-Slide student' if adapter else 'MergeSlide'} "
+    method = baseline or ('ADAPT-Slide student' if adapter else 'MergeSlide')
+    print(f"[Run] setting={args.setting} order={args.order} method={method} "
           f"protocol={'Task-IL' if task_il else 'Class-IL'} "
           f"evaluation={'continual' if args.prefix else 'final'} "
           f"folds={args.fold_start}..{args.fold_end - 1} "
@@ -226,6 +292,19 @@ def main(adapter=None, *, task_il=False):
         del titan
 
     for fold in range(args.fold_start, args.fold_end):
+        cached = args.output_dir / f"fold_{fold}" / "result.json"
+        if baseline and not args.check_data_only and cached.exists():
+            result = json.loads(cached.read_text())
+            if result["fold"] != fold:
+                raise ValueError(f"Invalid fold cache: {cached}")
+            results.append(result)
+            print(f"[Resume] {baseline} fold={fold} complete", flush=True)
+            if fold == args.fold_end - 1 and baseline.endswith(("+TENT-LN", "+SHOT++-LN")):
+                if args.prefix:
+                    report_prefixes(args.output_dir, results, args.max_slides_per_split, print_table=True)
+                else:
+                    save_classification_summary(args.output_dir, results, args.max_slides_per_split)
+            continue
         merged = args.merge_model_path / f"fold_{fold}/merged_final.pth"
         if not args.check_data_only and not merged.is_file():
             raise FileNotFoundError(merged)
@@ -240,9 +319,14 @@ def main(adapter=None, *, task_il=False):
             continue
 
         seed = int(cfg.training.seed) + fold
+        fold_dir = args.output_dir / f"fold_{fold}"
+        if baseline:
+            fold_dir.mkdir(exist_ok=True)
         if args.prefix:
             result = evaluate_prefixes(args, backbone, classifier, splits, names, offsets,
                                        device, adapter, seed, fold)
+            if baseline:
+                save_progress(fold_dir / "result.json", result)
             results.append(result)
             print(f"[Fold {fold}] Mean ACC={result['macc_acc'] * 100:.4f}% "
                   f"FGT={result['fgt_acc'] * 100:.4f} pp "
@@ -254,8 +338,8 @@ def main(adapter=None, *, task_il=False):
         state = torch.load(merged, map_location="cpu", weights_only=True)
         backbone.load_state_dict(state)
         adapt = adapter(backbone, classifier, args, seed) if adapter and not task_il else None
-        fold_dir = args.output_dir / f"fold_{fold}"
-        fold_dir.mkdir()
+        fit_s = fit_target(adapt, splits, seed, args.max_slides_per_split)
+        fold_dir.mkdir(exist_ok=bool(baseline))
         ys, ps, timed, per_task = [], [], [], {}
         task_class_rows = []
         for task, data in enumerate(splits):
@@ -303,15 +387,14 @@ def main(adapter=None, *, task_il=False):
                   "eval_s": sum(timed), "n_test": len(y), "per_task": per_task}
         if adapt is not None and not task_il:
             result["adaptation"] = adapt.diagnostics()
+            if fit_s:
+                result.update(fit_s=fit_s, predict_s=sum(timed), eval_s=fit_s + sum(timed))
+        if baseline:
+            save_progress(fold_dir / "result.json", result)
         results.append(result)
         print(f"[Fold {fold}] BAcc={result['bacc'] * 100:.4f}%", flush=True)
         print(json.dumps(result), flush=True)
-        summary = {}
-        for key in ("acc", "bacc", "pooled_acc", "pooled_bacc", "macro_f1", "weighted_f1", "eval_s"):
-            values = [row[key] for row in results]
-            summary[key] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
-        (args.output_dir / "summary.json").write_text(json.dumps(
-            {"summary": summary, "folds": results, "smoke_limit": args.max_slides_per_split}, indent=2))
+        save_classification_summary(args.output_dir, results, args.max_slides_per_split)
 
     if results and not args.prefix:
         print_bacc_table(results, "Task-IL" if task_il else "Class-IL")

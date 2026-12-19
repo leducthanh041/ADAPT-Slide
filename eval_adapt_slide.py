@@ -20,8 +20,8 @@ class StudentAdaptation:
         parser.add_argument("--lr", type=float)
         parser.add_argument("--anchor-weight", type=float)
 
-    @staticmethod
-    def load_config(args):
+    @classmethod
+    def load_config(cls, args):
         path = args.tta_config or Path(__file__).resolve().parent / f"configs/{args.setting}/best_config.json"
         config = json.loads(path.read_text())
         if config["tta_param_scope"] != "ln_only":
@@ -32,15 +32,12 @@ class StudentAdaptation:
         ):
             if getattr(args, attr) is None:
                 setattr(args, attr, convert(config[key]))
-        args.n_subbags = int(config["M"])
-        args.subbag_size = int(config["K_sub"])
-        args.top_ratio = float(config["top_ratio"])
         args.tta_config = str(path)
+        return config
 
     def __init__(self, backbone, classifier, args, seed):
         if not (args.n_steps >= 0 and args.lr > 0 and args.anchor_weight >= 0
-                and args.entropy_threshold >= 0 and args.n_subbags > 0
-                and args.subbag_size > 0 and 0 < args.top_ratio <= 1):
+                and args.entropy_threshold >= 0):
             raise ValueError("Invalid adaptation hyperparameters")
         self.backbone = backbone.eval().requires_grad_(False)
         self.classifier = classifier if callable(classifier) else classifier.detach()
@@ -60,24 +57,24 @@ class StudentAdaptation:
         print(f"[TTA config] {json.dumps(self.config())}", flush=True)
 
     def config(self):
-        return {k: getattr(self.args, k) for k in (
+        config = {k: getattr(self.args, k) for k in (
             "tta_config", "n_steps", "entropy_threshold", "lr", "anchor_weight",
-            "n_subbags", "subbag_size", "top_ratio",
         )}
+        return dict(config, adaptation_input="initial_wsi_sample", n_subbags=0,
+                    subbag_size=None, top_ratio=None)
 
     def logits(self, features, coords, ps):
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=features.is_cuda):
+        with torch.autocast("cuda", dtype=torch.bfloat16,
+                            enabled=features.is_cuda and torch.cuda.get_device_capability()[0] >= 8):
             z = self.backbone(features, coords, ps)
         return self.classifier(z.float()) if callable(self.classifier) else z.float() @ self.classifier
 
+    def adaptation_logits(self, features, coords, ps):
+        return self.logits(features, coords, ps)
+
     @torch.enable_grad()
     def step(self, features, coords, ps):
-        n = len(features)
-        bags = []
-        for _ in range(self.args.n_subbags):
-            idx = torch.randperm(n, generator=self.rng)[:self.args.subbag_size].to(features.device)
-            bags.append(self.logits(features[idx], coords[idx], ps))
-        selected, _ = select_confident_subbags(torch.cat(bags), self.args.top_ratio)
+        selected = self.adaptation_logits(features, coords, ps)
         loss = self.classification_loss(selected)
         if self.args.anchor_weight:
             loss = loss + self.args.anchor_weight * l2_anchor_loss(self.params, self.anchor)
@@ -112,6 +109,31 @@ class StudentAdaptation:
             "entropy_after_mean": self.entropy_after / n,
             "config": self.config(),
         }
+
+
+class TaskILAdaptation(StudentAdaptation):
+    """Preserve the Task-IL sub-bag experiment independently of Class-IL."""
+
+    @classmethod
+    def load_config(cls, args):
+        config = super().load_config(args)
+        args.n_subbags = int(config["M"])
+        args.subbag_size = int(config["K_sub"])
+        args.top_ratio = float(config["top_ratio"])
+        if not (args.n_subbags > 0 and args.subbag_size > 0 and 0 < args.top_ratio <= 1):
+            raise ValueError("Invalid Task-IL sub-bag configuration")
+
+    def config(self):
+        return dict(super().config(), adaptation_input="selected_subbags",
+                    n_subbags=self.args.n_subbags, subbag_size=self.args.subbag_size,
+                    top_ratio=self.args.top_ratio)
+
+    def adaptation_logits(self, features, coords, ps):
+        bags = []
+        for _ in range(self.args.n_subbags):
+            idx = torch.randperm(len(features), generator=self.rng)[:self.args.subbag_size].to(features.device)
+            bags.append(self.logits(features[idx], coords[idx], ps))
+        return select_confident_subbags(torch.cat(bags), self.args.top_ratio)[0]
 
 
 if __name__ == "__main__":

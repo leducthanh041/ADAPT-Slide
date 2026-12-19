@@ -18,6 +18,14 @@ env/
 ENV/
 .codex/
 .agents/
+.aws/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.coverage
+htmlcov/
 AGENTS.md
 SKILLS.md
 docs/CODEX_*.md
@@ -41,6 +49,8 @@ notebooks/.ipynb_checkpoints/
 /logs*/
 /checkpoints
 /checkpoints_ood
+/checkpoint_mapping_*
+/checkpoints_nfs_mirror
 /checkpoints_test/
 /results/
 /runs/
@@ -56,6 +66,14 @@ merged_weight_opcm_random_sampling_*.pth
 *.ckpt
 *.pth
 *.pt
+*.safetensors
+*.npz
+*.h5
+*.hdf5
+*.svs
+*.ndpi
+*.log
+slurm-*.out
 
 # ---------------------------------------------------------------------------
 # Temporary files, archives, and NFS leftovers

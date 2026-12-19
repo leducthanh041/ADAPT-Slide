@@ -1,0 +1,4 @@
+{
+  "dop": {"steps": 200, "lr": 0.0001, "epsilon": 0.99999, "alpha": 0.8, "beta": 0.999},
+  "nufilt": {"steps": 50, "lr": 0.001, "null_rank": 128, "rank": 64, "task_rank": 8}
+}

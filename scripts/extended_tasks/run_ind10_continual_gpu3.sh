@@ -5,7 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-3}"
 PY="${PYTHON_BIN:-/mmlab_students/storageStudents/nguyenvd/anaconda3/envs/mergePre/bin/python}"
 DATA="${BENCHMARK_ROOT:-/mmlab_students/storageStudents/nguyenvd/Thuchd/Benchmark_WSI/dataset}"
-LOG="${LOG_DIR:-logs/10_tasks/continual_ind_forward}"
+LOG="${LOG_DIR:-logs/10_tasks/ind_forward/continual}"
 START="${FOLD_START:-0}"
 END="${FOLD_END:-10}"
 MAP=checkpoint_mapping_ind10_forward
@@ -21,6 +21,7 @@ done
 
 for method in mergeslide adapt_slide; do
     out="$LOG/$method"
+    if [[ "$method" == adapt_slide ]]; then out+="_fullbag"; fi
     extra=()
     if [[ "$method" == adapt_slide ]]; then
         entry=eval_adapt_slide.py
