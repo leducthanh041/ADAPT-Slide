@@ -88,6 +88,7 @@ fi
 evaluate() {
     local kind="$1" method="$2" entry="$3"
     local out="$LOG/$kind/$method"
+    if [[ "$method" == adapt_slide ]]; then out+="_fullbag"; fi
     local -a extra=()
     if [[ "$kind" == continual ]]; then extra+=(--prefix --finetuned-checkpoints "$MAP"); fi
     if [[ "$method" == adapt_slide ]]; then extra+=(--tta-config configs/ood/best_config.json); fi

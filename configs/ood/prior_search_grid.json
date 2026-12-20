@@ -1,0 +1,6 @@
+{
+  "alpha": "[1e-2, 1e3] (log grid) plus gamma-dependent values",
+  "gamma": "[5e-5, 1] (log grid with local refinement)",
+  "tau": "Observed normalized entropy values in [0, 1]",
+  "protocol": "Exploratory tuning on test labels; LayerNorm adaptation hyperparameters fixed."
+}
