@@ -1,0 +1,10 @@
+{
+  "alpha": 2412,
+  "gamma": 0.00001543,
+  "tau": 0.642,
+  "dtype": "float64",
+  "gate": "normalized_entropy >= tau",
+  "reset": "task",
+  "input": "post_ln_uncorrected",
+  "selection": "exploratory_ind_forward_test_10fold_recovered_logits"
+}

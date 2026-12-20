@@ -157,3 +157,39 @@ tune_tta_grid_search.sh
 *.sh.bak*
 BRCA.sh.bak_invalid_utf8
 CESC.sh.bak_pre_mpp_filter
+
+# Traditional continual-learning experiments (local only)
+/adapt_slide/rehearsal.py
+/run_rehearsal.py
+/scripts/rehearsal/
+/scripts/naive_finetuning/
+/scripts/traditional_continual_learning/
+
+# External TTA baselines and their comparisons
+/eval_shotpp.py
+/eval_tent.py
+/scripts/tta_baselines
+/tests/test_shotpp.py
+/tests/test_tent_ln.py
+/tools/analysis/assemble_native_before_after.py
+/tools/analysis/attach_shared_mergeslide_before.py
+/tools/analysis/capture_native_classil_outputs.py
+/tools/analysis/plot_tta_guided_decision_umap.py
+/eval_eata.py
+/eval_cotta.py
+/tests/test_eata.py
+/tests/test_cotta.py
+
+# Local semantic ablations and prior search utilities (keep final configs)
+/adapt_slide/semantic_*.py
+/tests/test_semantic_tta.py
+/cache_ind_ln.py
+/eval_*_ln_prior.py
+/eval_taskil_prior_comparison.py
+/eval_taskil_semantic.py
+/scripts/extended_tasks/run_*prior.sh
+/scripts/extended_tasks/run_taskil_semantic.sh
+/scripts/extended_tasks/tune_*.sh
+/tools/*prior*.py
+/tools/*prior*.cpp
+/tune_ood_test.py

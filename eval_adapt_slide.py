@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from adapt_slide.tta_losses import entropy_loss, l2_anchor_loss, select_confident_subbags
+from adapt_slide.tta_losses import entropy_loss, l2_anchor_loss
 from eval_mergeslide import main
 
 
@@ -49,7 +49,7 @@ class StudentAdaptation:
         ]
         if not self.params:
             raise ValueError("No affine LayerNorm parameters in the merged model")
-        self.anchor = [p.detach().clone() for p in self.params]
+        self.anchor = [p.detach().clone() for p in self.params] if args.anchor_weight else None
         self.optimizer = torch.optim.Adam(self.params, lr=args.lr)
         self.rng = torch.Generator().manual_seed(seed)
         self.adapted = self.skipped = 0
@@ -112,28 +112,15 @@ class StudentAdaptation:
 
 
 class TaskILAdaptation(StudentAdaptation):
-    """Preserve the Task-IL sub-bag experiment independently of Class-IL."""
+    """Use Class-IL full-bag entropy on the local head with the configured LN anchor."""
 
     @classmethod
     def load_config(cls, args):
-        config = super().load_config(args)
-        args.n_subbags = int(config["M"])
-        args.subbag_size = int(config["K_sub"])
-        args.top_ratio = float(config["top_ratio"])
-        if not (args.n_subbags > 0 and args.subbag_size > 0 and 0 < args.top_ratio <= 1):
-            raise ValueError("Invalid Task-IL sub-bag configuration")
-
-    def config(self):
-        return dict(super().config(), adaptation_input="selected_subbags",
-                    n_subbags=self.args.n_subbags, subbag_size=self.args.subbag_size,
-                    top_ratio=self.args.top_ratio)
-
-    def adaptation_logits(self, features, coords, ps):
-        bags = []
-        for _ in range(self.args.n_subbags):
-            idx = torch.randperm(len(features), generator=self.rng)[:self.args.subbag_size].to(features.device)
-            bags.append(self.logits(features[idx], coords[idx], ps))
-        return select_confident_subbags(torch.cat(bags), self.args.top_ratio)[0]
+        if args.entropy_threshold is None:
+            args.entropy_threshold = 0.3
+        if args.anchor_weight is None:
+            args.anchor_weight = 1.0
+        return super().load_config(args)
 
 
 if __name__ == "__main__":

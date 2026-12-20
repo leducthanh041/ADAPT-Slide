@@ -48,6 +48,8 @@ def build_prompt_groups(tasks):
 
 @torch.no_grad()
 def predict(backbone, classifier, dataset, offset, device, seed, description, limit, adapt=None):
+    if hasattr(adapt, "predict_dataset"):
+        return adapt.predict_dataset(dataset, offset, seed, description, limit)
     if limit:
         dataset = torch.utils.data.Subset(dataset, range(min(len(dataset), limit)))
     loader = DataLoader(dataset, batch_size=1, shuffle=False, collate_fn=collate_MIL)
@@ -134,6 +136,8 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
         head = classifier[:, :offsets[stage + 1]]
         adapt = adapter(backbone, head, args, seed) if adapter else None
         print(f"[Fold {fold}] stage={stage + 1}/{n} checkpoint={ckpt}", flush=True)
+        if hasattr(adapt, "estimate_fisher"):
+            adapt.estimate_fisher([s[0] for s in splits[:stage + 1]], fold, ckpt)
         fit_s = fit_target(adapt, splits[:stage + 1], seed, args.max_slides_per_split)
         for task in range(stage + 1):
             y, p, elapsed = predict(backbone, head, splits[task][2], offsets[task], device,
@@ -146,8 +150,13 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
             if fit_s:
                 event["fit_s"] = fit_s if task == 0 else 0.
                 event["eval_s"] += event["fit_s"]
+            if hasattr(adapt, "estimate_fisher"):
+                event["fisher_s"] = adapt.fisher_s if task == 0 else 0.
+                event["total_s"] = elapsed + event["fisher_s"]
             logs.append(event)
             print(json.dumps(event), flush=True)
+        if hasattr(adapt, "estimate_fisher"):
+            save_progress(progress.with_name(f"diagnostics_{stage}.json"), adapt.diagnostics())
         if args.baseline:
             save_progress(progress, logs[-(stage + 1):])
         if adapt:
@@ -166,12 +175,18 @@ def evaluate_prefixes(args, backbone, classifier, splits, names, offsets, device
         writer = csv.DictWriter(handle, fieldnames=list(logs[0]))
         writer.writeheader()
         writer.writerows(logs)
-    return {"fold": fold, **continual_class_il_scores(matrices["acc"], matrices["count"])}
+    result = {"fold": fold, **continual_class_il_scores(matrices["acc"], matrices["count"])}
+    if "fisher_s" in logs[0]:
+        result.update({k: sum(row[k] for row in logs) for k in ("fisher_s", "eval_s", "total_s")})
+    return result
 
 
 def save_classification_summary(output_dir, results, limit):
     summary = {}
-    for key in ("acc", "bacc", "pooled_acc", "pooled_bacc", "macro_f1", "weighted_f1", "eval_s"):
+    keys = ("acc", "bacc", "pooled_acc", "pooled_bacc", "macro_f1", "weighted_f1", "eval_s")
+    if "prior_delta_pp" in results[0]:
+        keys += ("ln_bacc", "prior_delta_pp")
+    for key in keys:
         values = [row[key] for row in results]
         summary[key] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
     save_progress(output_dir / "summary.json", dict(summary=summary, folds=results, smoke_limit=limit))
@@ -228,7 +243,13 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
     supported_tta = ("NUFILT+ADAPT-Slide", "DOP+ADAPT-Slide",
                      "MergeSlide+SHOT++-LN", "NUFILT+SHOT++-LN", "DOP+SHOT++-LN",
                      "MergeSlide+TENT-LN", "NUFILT+TENT-LN", "DOP+TENT-LN")
-    if baseline and (args.merge_model_path is None or (adapter and (task_il or baseline not in supported_tta))):
+    supported_tta += tuple(name + "-fast" for name in supported_tta if name.endswith("+SHOT++-LN"))
+    supported_tta += tuple(name + suffix for name in ("MergeSlide", "NUFILT", "DOP")
+                           for suffix in ("+EATA-LN", "+CoTTA-LN"))
+    if task_il:
+        supported_tta = tuple(name for name in supported_tta if not name.endswith("+ADAPT-Slide"))
+        supported_tta += tuple(name + "+LN-Prior" for name in ("MergeSlide", "NUFILT", "DOP"))
+    if baseline and (args.merge_model_path is None or (adapter and baseline not in supported_tta)):
         parser.error("Expected explicit merge checkpoints and a supported evaluation mode")
     if args.order == "reverse" and args.setting != "ind":
         parser.error("Reverse order requires IND10")
@@ -299,7 +320,7 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
                 raise ValueError(f"Invalid fold cache: {cached}")
             results.append(result)
             print(f"[Resume] {baseline} fold={fold} complete", flush=True)
-            if fold == args.fold_end - 1 and baseline.endswith(("+TENT-LN", "+SHOT++-LN")):
+            if fold == args.fold_end - 1 and baseline.endswith(("+TENT-LN", "+SHOT++-LN", "+SHOT++-LN-fast", "+EATA-LN", "+CoTTA-LN")):
                 if args.prefix:
                     report_prefixes(args.output_dir, results, args.max_slides_per_split, print_table=True)
                 else:
@@ -335,9 +356,13 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
                             print_table=fold == args.fold_end - 1)
             continue
         seed_torch(device, seed)
+        if task_il and hasattr(adapter, "begin_fold"):
+            adapter.begin_fold(device)
         state = torch.load(merged, map_location="cpu", weights_only=True)
         backbone.load_state_dict(state)
         adapt = adapter(backbone, classifier, args, seed) if adapter and not task_il else None
+        if hasattr(adapt, "estimate_fisher"):
+            adapt.estimate_fisher([s[0] for s in splits], fold, merged)
         fit_s = fit_target(adapt, splits, seed, args.max_slides_per_split)
         fold_dir.mkdir(exist_ok=bool(baseline))
         ys, ps, timed, per_task = [], [], [], {}
@@ -351,10 +376,26 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
                 if adapter:
                     backbone.load_state_dict(state)
                     adapt = adapter(backbone, head, args, seed + task)
+                    if hasattr(adapt, "estimate_fisher"):
+                        adapt.estimate_fisher([data[0]], fold, merged, names[task])
+                    print(f"[Fold {fold}] Task-IL adaptation: {names[task]}", flush=True)
+                    fit_s += fit_target(adapt, [data], seed + task, args.max_slides_per_split)
                 offset = 0
             y, p, elapsed = predict(backbone, head, data[2], offset, device,
                                     seed + task, names[task], args.max_slides_per_split, adapt)
             score = class_il_scores(y, p)
+            if not task_il and hasattr(adapt, "take_post_ln_predictions"):
+                before = adapt.take_post_ln_predictions()
+                if before.shape != p.shape:
+                    raise ValueError("Mismatched pre/post correction predictions")
+                score["ln_only"] = class_il_scores(y, before)
+                correct_before = before.argmax(1) == y
+                correct_after = p.argmax(1) == y
+                score["corrected"] = int((~correct_before & correct_after).sum())
+                score["corrupted"] = int((correct_before & ~correct_after).sum())
+                print(f"[Fold {fold}] {names[task]} bACC LN={score['ln_only']['bacc']:.4%} "
+                      f"LN+C={score['bacc']:.4%} corrected={score['corrected']} "
+                      f"corrupted={score['corrupted']}", flush=True)
             if task_il:
                 lo, hi = offsets[task:task + 2]
                 _, rows = class_il_fold_metrics(y, p, classes[lo:hi])
@@ -387,8 +428,17 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
                   "eval_s": sum(timed), "n_test": len(y), "per_task": per_task}
         if adapt is not None and not task_il:
             result["adaptation"] = adapt.diagnostics()
-            if fit_s:
-                result.update(fit_s=fit_s, predict_s=sum(timed), eval_s=fit_s + sum(timed))
+            if hasattr(adapt, "take_post_ln_predictions"):
+                result["ln_bacc"] = float(np.mean([r["ln_only"]["bacc"] for r in per_task.values()]))
+                result["prior_delta_pp"] = 100 * (result["bacc"] - result["ln_bacc"])
+                print(f"[Fold {fold}] Prior delta={result['prior_delta_pp']:+.4f} pp", flush=True)
+        if hasattr(adapt, "estimate_fisher"):
+            fisher_s = sum(s["adaptation"]["fisher_s"] for s in per_task.values()) if task_il else adapt.fisher_s
+            result.update(fisher_s=fisher_s, total_s=fisher_s + result["eval_s"])
+        if fit_s:
+            result.update(fit_s=fit_s, predict_s=sum(timed), eval_s=fit_s + sum(timed))
+        if task_il and hasattr(adapter, "finish_fold"):
+            adapter.finish_fold(result, args, device, y, p)
         if baseline:
             save_progress(fold_dir / "result.json", result)
         results.append(result)
@@ -398,6 +448,8 @@ def main(adapter=None, *, task_il=False, argv=None, baseline=None):
 
     if results and not args.prefix:
         print_bacc_table(results, "Task-IL" if task_il else "Class-IL")
+        if task_il and hasattr(adapter, "report"):
+            adapter.report(args, results)
 
 
 if __name__ == "__main__":
